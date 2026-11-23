@@ -1618,17 +1618,42 @@ export class MemoryStore {
     };
     for (const l of leafRows) bucket(l.revision_id).leaves.push(l);
     for (const r of nodeRows) bucket(r.revision_id).nodes.push(r);
-    for (const [, bkt] of byRev) {
+    // 回放必须严格按版本降序：Map 的插入序先走完所有带叶级行的版本、再走只有节点行的版本，
+    // 直接迭代会让「只有节点行」的版本晚于更高版本的叶级行回放（节点挂到尚不存在的父节点上而被丢掉）
+    for (const rev of [...byRev.keys()].sort((x, y) => y - x)) {
+      const bkt = byRev.get(rev)!;
+      const restores: typeof leafRows = [];
       for (const l of bkt.leaves) {
         if (l.kind === "add") leafMap.delete(l.leaf_uid);
-        else if (l.kind === "remove" || l.kind === "restore") {
+        else if (l.kind === "update") {
+          const e = leafMap.get(l.leaf_uid);
+          if (e && l.before_text != null) e.text = l.before_text;
+        } else restores.push(l);
+      }
+      if (restores.length > 0) {
+        // before_ord 是「本版本写入前」叶子数组的下标。只有当该节点现存叶子的 ord 恰好是写入后
+        // 数组的稠密下标（0..n-1）时，按 before_ord 腾位插入才能还原原顺序；撤销 add 会留下空档，
+        // 所以先把涉及的节点重新编号，再按 before_ord 升序插回。
+        const touched = new Set(restores.map((l) => l.before_node_uid ?? l.node_uid));
+        const byNode = new Map<string, Array<{ uid: string; ord: number }>>();
+        for (const [uid, e] of leafMap) {
+          if (!touched.has(e.nodeUid)) continue;
+          const arr = byNode.get(e.nodeUid);
+          if (arr) arr.push({ uid, ord: e.ord });
+          else byNode.set(e.nodeUid, [{ uid, ord: e.ord }]);
+        }
+        for (const arr of byNode.values()) {
+          arr.sort((x, y) => x.ord - y.ord || (x.uid < y.uid ? -1 : 1));
+          arr.forEach((x, i) => {
+            leafMap.get(x.uid)!.ord = i;
+          });
+        }
+        restores.sort((x, y) => (x.before_ord ?? 0) - (y.before_ord ?? 0));
+        for (const l of restores) {
           const nu = l.before_node_uid ?? l.node_uid;
           const o = l.before_ord ?? 0;
           for (const e of leafMap.values()) if (e.nodeUid === nu && e.ord >= o) e.ord++; // 腾出原序位
           leafMap.set(l.leaf_uid, { nodeUid: nu, ord: o, text: l.before_text ?? "" });
-        } else if (l.kind === "update") {
-          const e = leafMap.get(l.leaf_uid);
-          if (e && l.before_text != null) e.text = l.before_text;
         }
       }
       for (const r of bkt.nodes) {
