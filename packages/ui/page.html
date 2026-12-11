@@ -103,30 +103,106 @@
   .issue .rule { font-size: 11px; color: var(--dim); }
   .empty { color: var(--dim); padding: 20px; text-align: center; }
   mark { background: #fde68a; padding: 0 2px; border-radius: 2px; }
+  /* ---------- 视图导航 / 会话台账 / Inbox ---------- */
+  #navbar { display: flex; gap: 6px; }
+  .navbtn { padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel);
+            color: var(--dim); font: inherit; font-size: 12px; cursor: pointer; }
+  .navbtn:hover { border-color: var(--accent); color: var(--accent); }
+  .navbtn.on { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  #inbox-badge { display: inline-block; min-width: 15px; padding: 0 4px; margin-left: 4px;
+                 border-radius: 9px; background: var(--warn); color: #fff; font-size: 11px; text-align: center; }
+  #side-tree { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #side-tree[hidden] { display: none; }
+  #side-sessions { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #side-sessions[hidden] { display: none; }
+  #sess-filter { padding: 10px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; }
+  #sess-project { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font: inherit;
+                  font-size: 12px; max-width: 132px; }
+  #sess-q { flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+  #session-list { flex: 1; overflow: auto; padding: 8px; }
+  .sess-day { font-size: 11px; color: var(--dim); margin: 10px 0 4px 4px; letter-spacing: .04em; }
+  .sess-card { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px;
+               cursor: pointer; background: var(--panel); }
+  .sess-card:hover { border-color: var(--accent); }
+  .sess-card.active { border-color: var(--accent); background: var(--accent-bg); }
+  .sess-line1 { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+  .sess-title { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess-meta { font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .pend { color: var(--warn); }
+  .badge { font-size: 11px; padding: 0 6px; border-radius: 10px; background: #f1f0ef; color: var(--dim); flex: none; }
+  .badge.b-ok { background: var(--add-bg); color: var(--add); }
+  .badge.b-run { background: var(--accent-bg); color: var(--accent); }
+  .badge.b-exp { background: #fef9c3; color: #a16207; }
+  .badge.b-brief { background: #f1f0ef; color: var(--dim); }
+  .sess-detail { display: grid; grid-template-columns: minmax(0, 1fr) 264px; gap: 20px; align-items: start; }
+  .sess-side { border-left: 1px solid var(--border); padding-left: 16px; }
+  .sess-files { margin: 8px 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .sess-files code { background: #f1f0ef; border: 1px solid var(--border); border-radius: 4px;
+                     padding: 0 5px; font: 12px/1.6 ui-monospace, monospace; }
+  .rev-mini { font-size: 12px; padding: 3px 4px; color: var(--dim); border-radius: 4px; cursor: pointer; }
+  .rev-mini:hover { background: var(--accent-bg); color: var(--accent); }
+  .rev-mini .op { color: var(--accent); }
+  .cand { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--panel); }
+  .cand-head { display: flex; gap: 8px; align-items: center; font-size: 12px; }
+  .cand-head code { background: #f1f0ef; border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; }
+  .cand-status { margin-left: auto; font-size: 11px; color: var(--dim); }
+  .cand-status.pending { color: var(--warn); }
+  .cand-status.accepted { color: var(--add); }
+  .cand-fact { margin: 6px 0 4px; }
+  .cand-reason, .cand-meta { font-size: 11px; color: var(--dim); }
+  .cand-edit { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+  .cand-edit[hidden] { display: none; }
+  .cand-edit-row { display: flex; gap: 6px; }
+  .cand-edit-row select { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 12.5px; }
+  .cand-edit input, .cand-edit textarea { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px;
+                                         font: inherit; font-size: 12.5px; width: 100%; }
+  .cand-actions { display: flex; gap: 8px; margin-top: 8px; }
+  .act { padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel);
+         font: inherit; font-size: 12px; cursor: pointer; }
+  .act.accept { border-color: var(--add); color: var(--add); }
+  .act.dismiss { border-color: var(--del); color: var(--del); }
+  .act:hover { background: var(--accent-bg); }
+  .hint { font-size: 12px; color: var(--dim); margin-bottom: 12px; }
 </style>
 </head>
 <body>
 <header>
   <h1>🧠 Memory X</h1>
+  <nav id="navbar">
+    <button class="navbtn on" data-mode="tree">记忆树</button>
+    <button class="navbtn" data-mode="sessions">会话台账</button>
+    <button class="navbtn" data-mode="inbox">待审 Inbox<span id="inbox-badge" hidden></span></button>
+  </nav>
   <span class="stats" id="stats"></span>
   <span class="rev" id="rev"></span>
 </header>
 <main>
   <div id="side">
-    <div id="searchbar">
-      <input id="q" placeholder="搜索记忆…（回车）">
+    <div id="side-tree">
+      <div id="searchbar">
+        <input id="q" placeholder="搜索记忆…（回车）">
+      </div>
+      <div id="treebar">
+        <button id="expand-all" class="toolbtn" title="展开全部节点">展开全部</button>
+        <button id="collapse-all" class="toolbtn" title="折叠全部节点">折叠全部</button>
+      </div>
+      <div id="tree"></div>
     </div>
-    <div id="treebar">
-      <button id="expand-all" class="toolbtn" title="展开全部节点">展开全部</button>
-      <button id="collapse-all" class="toolbtn" title="折叠全部节点">折叠全部</button>
+    <div id="side-sessions" hidden>
+      <div id="sess-filter">
+        <select id="sess-project" title="按项目过滤"></select>
+        <input id="sess-q" placeholder="搜标题/项目…（回车）">
+      </div>
+      <div id="session-list"></div>
     </div>
-    <div id="tree"></div>
   </div>
   <div id="content">
     <div class="view on" id="v-node"></div>
     <div class="view" id="v-search"></div>
     <div class="view" id="v-history"></div>
     <div class="view" id="v-lint"></div>
+    <div class="view" id="v-sessions"></div>
+    <div class="view" id="v-inbox"></div>
   </div>
 </main>
 <script type="module">
@@ -325,6 +401,7 @@ function renderTree() {
       wrap.className = "node";
       const row = document.createElement("div");
       row.className = "row";
+      row.dataset.path = n.path;
       row.style.paddingLeft = `${6 + depth * 14}px`;
       const hasKids = n.children.length > 0;
       const open = expanded.has(n.path);
@@ -332,23 +409,34 @@ function renderTree() {
       caret.className = "caret";
       caret.textContent = hasKids ? (open ? "▼" : "▶") : "·";
       // 只有点击箭头才切换展开/折叠（阻止冒泡，避免同时选中）
-      caret.onclick = (e) => {
+      const toggleOpen = () => {
         if (!hasKids) return;
-        e.stopPropagation();
         expanded.has(n.path) ? expanded.delete(n.path) : expanded.add(n.path);
         renderTree();
         saveUrlState();
+      };
+      caret.onclick = (e) => {
+        if (!hasKids) return;
+        e.stopPropagation();
+        toggleOpen();
       };
       const t = document.createElement("span"); t.className = "t"; t.textContent = n.title;
       row.append(caret, t);
       if (n.leafTotal > 0) { const c = document.createElement("span"); c.className = "count"; c.textContent = n.leafTotal; row.append(c); }
       if (n.hasContent) { const d = document.createElement("span"); d.className = "diamond"; d.textContent = "◆"; row.append(d); }
       if (n.path === ACTIVE) row.classList.add("active");
-      // 点击行本身只选中节点，不影响展开态
+      // 点击行本身只选中节点，不影响展开态（不重绘整树，以免打断双击）
       row.onclick = () => {
         showNode(n);
-        renderTree();
+        markActive(n.path);
         saveUrlState();
+      };
+      // 双击行切换展开/折叠（双击箭头交给 caret 自己处理，避免来回抵消）
+      row.ondblclick = (e) => {
+        if (e.target.closest(".caret")) return;
+        if (!hasKids) return;
+        e.preventDefault();
+        toggleOpen();
       };
       wrap.appendChild(row);
       if (hasKids && open) build(n.children, depth + 1, wrap);
@@ -357,6 +445,13 @@ function renderTree() {
   };
   build(TREE, 0, frag);
   el.appendChild(frag);
+}
+
+// 只刷新高亮，不重绘整树（重绘会打断双击手势）
+function markActive(path) {
+  document.querySelectorAll("#tree .row.active").forEach((r) => r.classList.remove("active"));
+  const row = document.querySelector(`#tree .row[data-path="${CSS.escape(path)}"]`);
+  if (row) row.classList.add("active");
 }
 
 function findByPath(path) {
@@ -480,9 +575,10 @@ function refreshTimes() {
   });
 }
 
-async function showHistory() {
+async function showHistory(openRevId = null) {
+  syncTreeNav();
   switchView("#v-history");
-  const { revisions } = await api("/api/revisions?limit=100");
+  const { revisions } = await api("/api/revisions?limit=200");
   $("#v-history").innerHTML = revisions.map((r) => {
     const d = parseUtc(r.createdAt);
     const tip = d ? ` title="${esc(localFull(d))}"` : "";
@@ -528,9 +624,17 @@ async function showHistory() {
       block.after(box);
     };
   });
+  if (openRevId != null) {
+    const target = $("#v-history").querySelector(`.rev-item[data-id="${Number(openRevId)}"]`);
+    if (target) {
+      target.scrollIntoView({ block: "center" });
+      await target.onclick();
+    }
+  }
 }
 
 async function showLint() {
+  syncTreeNav();
   switchView("#v-lint");
   const { issues } = await api("/api/lint");
   $("#v-lint").innerHTML = issues.length === 0
@@ -542,6 +646,233 @@ async function showLint() {
       </div>`).join("");
 }
 
+// ---------- 会话台账 & Inbox（PS：人回顾与候选审阅）----------
+let MODE = "tree";
+let SESSIONS = [];
+let CURRENT_SESSION = null;
+const OUTCOME_LABEL = {
+  resolved: ["✓ 已解决", "ok"],
+  in_progress: ["⏳ 进行中", "run"],
+  exploratory: ["🔍 调研", "exp"],
+  brief: ["· 简短", "brief"],
+};
+const outcomeBadgeHtml = (o) => {
+  const [label, cls] = OUTCOME_LABEL[o] ?? [o, "run"];
+  return `<span class="badge b-${cls}">${esc(label)}</span>`;
+};
+const shortName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() : "未知项目");
+
+/** 进入树附属子视图（历史/体检）时，侧边栏与顶栏导航同步切回记忆树 */
+function syncTreeNav() {
+  if (MODE === "tree") return;
+  MODE = "tree";
+  document.querySelectorAll("#navbar .navbtn").forEach((b) => b.classList.toggle("on", b.dataset.mode === "tree"));
+  $("#side-tree").hidden = false;
+  $("#side-sessions").hidden = true;
+}
+
+function setMode(mode) {
+  MODE = mode;
+  document.querySelectorAll("#navbar .navbtn").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+  $("#side-tree").hidden = mode !== "tree";
+  $("#side-sessions").hidden = mode === "tree";
+  if (mode === "tree") { switchView("#v-node"); renderTree(); }
+  if (mode === "sessions") { switchView("#v-sessions"); loadSessionsList(); }
+  if (mode === "inbox") { switchView("#v-inbox"); loadInbox(); }
+}
+
+function setBadge(n) {
+  const el = $("#inbox-badge");
+  el.hidden = !(n > 0);
+  el.textContent = n > 0 ? String(n) : "";
+}
+
+async function refreshInboxBadge() {
+  try {
+    const d = await api("/api/inbox?limit=1");
+    setBadge(d.pendingTotal ?? 0);
+  } catch {}
+}
+
+async function loadSessionsList() {
+  const params = new URLSearchParams();
+  if ($("#sess-project").value) params.set("cwd", $("#sess-project").value);
+  const q = $("#sess-q").value.trim();
+  if (q) params.set("q", q);
+  const d = await api(`/api/sessions?${params.toString()}`);
+  SESSIONS = d.sessions;
+  setBadge(d.pendingTotal ?? 0);
+  const sel = $("#sess-project");
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">全部项目</option>` +
+    d.projects.map((p) => `<option value="${esc(p)}">${esc(shortName(p))}</option>`).join("");
+  sel.value = cur;
+  renderSessionList();
+}
+
+function renderSessionList() {
+  const el = $("#session-list");
+  if (SESSIONS.length === 0) {
+    el.innerHTML = `<div class="empty">暂无会话<br><span style="font-size:12px">会话在每轮结束后自动登记</span></div>`;
+    return;
+  }
+  const groups = new Map();
+  for (const s of SESSIONS) {
+    const d = parseUtc(s.endedAt);
+    const key = d ? `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}` : "未知日期";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  let html = "";
+  for (const [day, list] of groups) {
+    html += `<div class="sess-day">${esc(day)}</div>`;
+    html += list.map((s) => `
+      <div class="sess-card${s.id === CURRENT_SESSION ? " active" : ""}" data-id="${esc(s.id)}">
+        <div class="sess-line1">${outcomeBadgeHtml(s.outcome)}<span class="sess-title">${esc(s.title ?? "（未生成摘要）")}</span></div>
+        <div class="sess-meta">${esc(shortName(s.cwd))} · ${s.userTurns} 轮 · ${s.events} 事件${s.pendingCandidates ? ` · <b class="pend">待审 ${s.pendingCandidates}</b>` : ""}${s.dirty ? " · ⏳ 待摘要" : ""}</div>
+      </div>`).join("");
+  }
+  el.innerHTML = html;
+  el.querySelectorAll(".sess-card").forEach((c) => {
+    c.onclick = () => showSession(c.dataset.id);
+  });
+}
+
+async function showSession(id) {
+  CURRENT_SESSION = id;
+  switchView("#v-sessions");
+  const el = $("#v-sessions");
+  el.innerHTML = `<div class="empty">载入中…</div>`;
+  const d = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  const s = d.session;
+  const start = parseUtc(s.startedAt);
+  const end = parseUtc(s.endedAt);
+  const pending = d.candidates.filter((c) => c.status === "pending").length;
+  const files = s.modifiedFiles.length
+    ? `<div class="sess-files">${s.modifiedFiles.map((f) => `<code title="${esc(f)}">${esc(f.split("/").pop())}</code>`).join("")}</div>`
+    : "";
+  el.innerHTML = `
+    <div class="sess-detail">
+      <div class="sess-main">
+        <div class="crumb">会话 <b>${esc(s.id.slice(0, 8))}</b>${s.name ? ` · ${esc(s.name)}` : ""}</div>
+        <h2 class="nd-title">${outcomeBadgeHtml(s.outcome)} ${esc(s.title ?? "（未生成摘要）")}</h2>
+        <div class="sess-meta">${start ? esc(localFull(start)) : esc(s.startedAt)} → ${end ? esc(localFull(end)) : esc(s.endedAt)}</div>
+        <div class="sess-meta">${esc(s.cwd ?? "（未知项目）")} · ${s.events} 事件 / ${s.userTurns} 轮用户输入${s.dirty ? " · ⏳ 待摘要" : ""}</div>
+        ${files}
+        ${s.summaryMd
+          ? `<div class="section-title">复盘</div><div class="content-block md" id="sess-summary"></div>`
+          : `<div class="empty">尚未生成复盘（空闲或下次启动时自动补算）</div>`}
+        <div class="section-title">候选记忆（${pending} 条待审 / 共 ${d.candidates.length}）</div>
+        <div id="sess-cands"></div>
+      </div>
+      <div class="sess-side">
+        <div class="section-title">该时段树版本（${d.revisions.length}）</div>
+        ${d.revisions.length
+          ? d.revisions.map((r) => `<div class="rev-mini" data-rev="${r.id}" title="点击查看版本 #${r.id} 变更">#${r.id} <span class="op">${esc(r.op)}</span> ${esc(r.path ?? "")}</div>`).join("")
+          : `<div class="empty">无</div>`}
+      </div>
+    </div>`;
+  if (s.summaryMd) {
+    const box = $("#sess-summary");
+    box.innerHTML = renderMarkdown(s.summaryMd);
+    renderMermaid(box);
+  }
+  el.querySelectorAll(".rev-mini[data-rev]").forEach((node) => {
+    node.onclick = () => showHistory(Number(node.dataset.rev));
+  });
+  renderCandidateList($("#sess-cands"), d.candidates, true);
+  renderSessionList();
+}
+
+async function loadInbox() {
+  const el = $("#v-inbox");
+  const d = await api("/api/inbox?status=pending");
+  setBadge(d.pendingTotal ?? 0);
+  if (d.candidates.length === 0) {
+    el.innerHTML = `<div class="empty">Inbox 为空 ✓ 没有待审记忆候选</div>`;
+    return;
+  }
+  el.innerHTML = `
+    <h2 class="nd-title">待审候选（${d.candidates.length}）</h2>
+    <div class="hint">确认后以 actor=inbox 写入记忆树，并自动挂来源证据；忽略只改状态不动树。可在「✎ 微调」里改路径或句子再入树。</div>
+    <div id="inbox-list"></div>`;
+  renderCandidateList($("#inbox-list"), d.candidates, false);
+}
+
+function renderCandidateList(el, list, withSession) {
+  if (list.length === 0) {
+    el.innerHTML = `<div class="empty">该会话暂无候选</div>`;
+    return;
+  }
+  el.innerHTML = list.map((c) => `
+    <div class="cand" data-id="${c.id}">
+      <div class="cand-head"><code>${esc(c.path)}</code>
+        <span class="cand-status ${esc(c.status)}">${c.status === "pending" ? "待审" : c.status === "accepted" ? "✓ 已入树" : "× 已忽略"}</span></div>
+      <div class="cand-fact">${esc(c.fact)}</div>
+      ${c.reason ? `<div class="cand-reason">理由：${esc(c.reason)}</div>` : ""}
+      <div class="cand-meta">${c.op === "update" ? `update${c.matchLeaf ? ` ← ${esc(String(c.matchLeaf).slice(0, 60))}` : ""}` : "add"}${c.episodeId != null ? ` · ep#${c.episodeId}` : ""}${withSession ? "" : (c.sessionTitle ? ` · ${esc(c.sessionTitle)}` : ` · 会话 ${esc(c.sessionId.slice(0, 8))}`)}</div>
+      <div class="cand-edit" hidden>
+        <div class="cand-edit-row">
+          <select class="cand-op" title="入树方式">
+            <option value="add"${c.op === "add" ? " selected" : ""}>add 新增叶子</option>
+            <option value="update"${c.op === "update" ? " selected" : ""}>update 替换旧叶</option>
+          </select>
+          <input class="cand-path" value="${esc(c.path)}" placeholder="节点路径">
+        </div>
+        <input class="cand-match" value="${esc(c.matchLeaf ?? "")}" placeholder="要被替换的旧叶子原文（仅 update 必填）"${c.op === "update" ? "" : " hidden"}>
+        <textarea class="cand-text" rows="2">${esc(c.fact)}</textarea>
+      </div>
+      ${c.status === "pending" ? `
+      <div class="cand-actions">
+        <button class="act edit">✎ 微调</button>
+        <button class="act accept">✓ 确认入树</button>
+        <button class="act dismiss">× 忽略</button>
+      </div>` : ""}
+    </div>`).join("");
+  el.querySelectorAll(".cand").forEach((card) => {
+    const id = Number(card.dataset.id);
+    const editBox = card.querySelector(".cand-edit");
+    const opSel = card.querySelector(".cand-op");
+    const matchInput = card.querySelector(".cand-match");
+    opSel?.addEventListener("change", () => {
+      if (matchInput) matchInput.hidden = opSel.value !== "update";
+    });
+    card.querySelector(".edit")?.addEventListener("click", () => { editBox.hidden = !editBox.hidden; });
+    card.querySelector(".accept")?.addEventListener("click", () => {
+      const body = {};
+      if (!editBox.hidden) {
+        const p = card.querySelector(".cand-path").value.trim();
+        const t = card.querySelector(".cand-text").value.trim();
+        const op = opSel?.value;
+        if (p) body.path = p;
+        if (t) body.fact = t;
+        if (op === "add" || op === "update") body.op = op;
+        if (op === "update" && matchInput) body.matchLeaf = matchInput.value.trim();
+      }
+      inboxAction(id, "accept", body);
+    });
+    card.querySelector(".dismiss")?.addEventListener("click", () => inboxAction(id, "dismiss"));
+  });
+}
+
+async function inboxAction(id, action, body) {
+  try {
+    const r = await fetch(`/api/inbox/${id}/${action}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    });
+    const d = await r.json();
+    if (!r.ok) { alert(d.error ?? "操作失败"); return; }
+    await refreshInboxBadge();
+    await refresh();
+    if (MODE === "inbox") await loadInbox();
+    if (CURRENT_SESSION) await showSession(CURRENT_SESSION);
+  } catch (e) {
+    alert(`操作失败：${e.message ?? e}`);
+  }
+}
+
 // ---------- 顶栏动作 ----------
 $("#stats").textContent = "";
 $("#stats").style.cursor = "pointer";
@@ -550,11 +881,16 @@ $("#stats").onclick = showLint;
 $("#rev").textContent = "";
 $("#rev").style.cursor = "pointer";
 $("#rev").title = "点击查看版本历史";
-$("#rev").onclick = showHistory;
+$("#rev").onclick = () => showHistory();
 
 $("#q").onkeydown = (e) => { if (e.key === "Enter" && e.target.value.trim()) showSearch(e.target.value.trim()); };
 $("#expand-all").onclick = expandAll;
 $("#collapse-all").onclick = collapseAll;
+document.querySelectorAll("#navbar .navbtn").forEach((b) => {
+  b.onclick = () => setMode(b.dataset.mode);
+});
+$("#sess-project").onchange = () => loadSessionsList();
+$("#sess-q").onkeydown = (e) => { if (e.key === "Enter") loadSessionsList(); };
 
 // ---------- 初始化 + 轮询 ----------
 async function refresh() {
@@ -571,11 +907,13 @@ async function refresh() {
   }
 }
 await refresh();
+await refreshInboxBadge();
 window.addEventListener("hashchange", () => {
   expanded.clear();
   for (const p of readExpanded()) expanded.add(p);
   renderTree();
 });
+let ticks = 0;
 setInterval(async () => {
   refreshTimes();
   try {
@@ -583,6 +921,7 @@ setInterval(async () => {
     if (ping.latest !== lastRev && lastRev !== -1) refresh();
     lastRev = ping.latest;
   } catch {}
+  if (++ticks % 3 === 0 && MODE !== "inbox") refreshInboxBadge();
 }, 2000);
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }

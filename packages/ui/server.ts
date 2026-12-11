@@ -1,8 +1,8 @@
 /**
- * Memory X 只读 Web UI（零依赖：node:http + 单文件 HTML）。
+ * Memory X Web UI（零依赖：node:http + 单文件 HTML）。
  *
  * 设计约束：
- * - 只读——一切编辑经 Agent（pi 会话）进行，UI 不提供写路径
+ * - 树是只读的：编辑经 Agent（pi 会话）进行；仅 **Inbox 确认/忽略** 是受控写路径（本地回环 + Origin 校验）
  * - server 是 core 之上的 JSON 薄壳；数据形状与 core 概念一一对应
  * - factory 注入 MemoryFile：扩展内复用同一实例（实时），
  *   独立运行时每次重开（跨进程新鲜度）
@@ -50,6 +50,47 @@ export async function startUiServer(mfFactory: () => Promise<MemoryFile>, opts: 
     res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify(body));
   };
+
+  /** 受控写接口的跨站防护：Origin 必须与本机 Host 同源且为回环地址 */
+  const originAllowed = (req: any): boolean => {
+    const origin = req.headers.origin;
+    if (!origin) return true; // 同源 fetch（部分浏览器场景不带 Origin）/ curl
+    try {
+      const u = new URL(origin);
+      const host = String(req.headers.host ?? "");
+      if (u.host !== host) return false;
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    } catch {
+      return false;
+    }
+  };
+
+  /** 读 JSON body（限长 64KB，超限直接断连接） */
+  const readJsonBody = (req: any): Promise<any> =>
+    new Promise((resolve, reject) => {
+      const MAX = 64 * 1024;
+      let size = 0;
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > MAX) {
+          reject(new Error("请求体过大（上限 64KB）"));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw === "") return resolve({});
+        try {
+          resolve(JSON.parse(raw));
+        } catch {
+          reject(new Error("请求体不是合法 JSON"));
+        }
+      });
+      req.on("error", reject);
+    });
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${host}`);
@@ -100,6 +141,60 @@ export async function startUiServer(mfFactory: () => Promise<MemoryFile>, opts: 
       }
       if (url.pathname === "/api/ping") {
         return json(res, 200, { latest: mf.listRevisions(1)[0]?.id ?? 0 });
+      }
+
+      // ---------- 会话台账（Session Ledger）----------
+      if (url.pathname === "/api/sessions") {
+        const sessions = mf.listSessions({
+          cwd: url.searchParams.get("cwd") ?? undefined,
+          date: url.searchParams.get("date") ?? undefined,
+          query: url.searchParams.get("q") ?? undefined,
+          limit: Number(url.searchParams.get("limit") ?? 40),
+        });
+        const all = mf.listSessions({ limit: 500 });
+        const projects = [...new Set(all.map((s) => s.cwd).filter((c): c is string => c != null))].sort();
+        return json(res, 200, { sessions, projects, pendingTotal: mf.pendingCandidateCount() });
+      }
+      const sessionMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
+      if (sessionMatch) {
+        const detail = mf.getSessionDetail(decodeURIComponent(sessionMatch[1]!));
+        if (!detail) return json(res, 404, { error: "会话不存在" });
+        return json(res, 200, detail);
+      }
+
+      // ---------- 待审 Inbox ----------
+      if (url.pathname === "/api/inbox") {
+        const status = (url.searchParams.get("status") ?? "pending") as any;
+        return json(res, 200, {
+          candidates: mf.listCandidates({ status, limit: Number(url.searchParams.get("limit") ?? 100) }),
+          pendingTotal: mf.pendingCandidateCount(),
+        });
+      }
+
+      // ---------- 受控写接口（仅本地回环 + POST）----------
+      const inboxMatch = url.pathname.match(/^\/api\/inbox\/(\d+)\/(accept|dismiss)$/);
+      if (inboxMatch) {
+        if (req.method !== "POST") return json(res, 405, { error: "只接受 POST" });
+        if (!originAllowed(req)) return json(res, 403, { error: "跨站请求已拒绝（Origin 非本机回环）" });
+        const id = Number(inboxMatch[1]);
+        const action = inboxMatch[2];
+        let body: any = {};
+        try {
+          body = await readJsonBody(req);
+        } catch (e) {
+          return json(res, 400, { error: (e as Error).message });
+        }
+        if (action === "dismiss") {
+          const r = mf.dismissCandidate(id);
+          return json(res, r.ok ? 200 : 400, r);
+        }
+        const r = await mf.acceptCandidate(id, {
+          path: typeof body?.path === "string" ? body.path : undefined,
+          fact: typeof body?.fact === "string" ? body.fact : undefined,
+          op: body?.op === "update" || body?.op === "add" ? body.op : undefined,
+          matchLeaf: typeof body?.matchLeaf === "string" ? body.matchLeaf : undefined,
+        });
+        return json(res, r.ok ? 200 : 400, r);
       }
       return json(res, 404, { error: "not found" });
     } catch (e) {
