@@ -81,6 +81,41 @@ export function parseArgs(argv: string[]): Args {
   return out;
 }
 
+/**
+ * 选摘要用的 base/key/model。
+ * 默认走 LlmClient.fromEnv；但 litellm 网关对部分模型名直接 404，
+ * 而本机 magpie 代理（PI_PROVIDER=magpie）对同一模型名可用：探测到就优先用它。
+ * 覆盖：MX_SUMMARY_BASE_URL / MX_SUMMARY_API_KEY / MX_SUMMARY_MODEL。
+ */
+export async function resolveSummaryBase(): Promise<{ base: string; key: string; model: string } | null> {
+  const explicit = process.env.MX_SUMMARY_BASE_URL ?? process.env.EVAL_BASE_URL;
+  const key =
+    process.env.MX_SUMMARY_API_KEY ??
+    process.env.EVAL_API_KEY ??
+    process.env.LITELLM_API_KEY ??
+    process.env.PI_RUNTIME_GATEWAY_API_KEY ??
+    "";
+  const rawModel = process.env.MX_SUMMARY_MODEL ?? process.env.EVAL_MODEL ?? process.env.PI_MODEL ?? "";
+  const model = rawModel.includes("/") ? rawModel.slice(rawModel.lastIndexOf("/") + 1) : rawModel;
+  const fallbackModel = model || "deepseek-v4-1-flash-1017";
+  if (explicit) return { base: explicit.replace(/\/+$/, ""), key, model: fallbackModel };
+  if (process.env.PI_PROVIDER !== "magpie") return null;
+  // 本机 magpie 代理：与 pi 运行时同源，模型名/配额完全一致
+  for (const port of [3425, 3426, 8080]) {
+    const base = `http://127.0.0.1:${port}/v1`;
+    try {
+      const res = await fetch(`${base}/models`, {
+        headers: { authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(600),
+      });
+      if (res.ok) return { base, key, model: fallbackModel };
+    } catch {
+      // 这个端口没有 magpie
+    }
+  }
+  return null;
+}
+
 /** 扫描 pi 会话文件，建立 sessionId → 元数据映射 */
 export async function scanSessionMeta(sessionsDir: string): Promise<Map<string, SessionMeta>> {
   const out = new Map<string, SessionMeta>();
@@ -158,6 +193,14 @@ async function main(): Promise<void> {
   console.log(`记忆仓：${args.dir}`);
   console.log(`会话目录：${args.sessionsDir}`);
   console.log(`模式：${args.dryRun ? "dry-run（不调模型、不写库）" : "实跑"}`);
+  if (!args.dryRun) {
+    const b = await resolveSummaryBase();
+    console.log(
+      b
+        ? `模型端点：${b.base} · ${args.model ?? b.model}（自动探测，可用 MX_SUMMARY_BASE_URL/MODEL 覆盖）`
+        : `模型端点：LlmClient.fromEnv（默认为运行时网关；直连 404 时可设 MX_SUMMARY_BASE_URL=http://127.0.0.1:3425/v1）`,
+    );
+  }
 
   const mf = await MemoryFile.open(args.dir);
   const meta = await scanSessionMeta(args.sessionsDir);
@@ -231,11 +274,60 @@ async function main(): Promise<void> {
   console.log(`待摘要会话：${todo.length} 个（已摘要 ${sessions.length - pending.length} 个）`);
 
   const toc = tocDigest(mf.root, { maxChars: 1600 });
-  let llm: LlmClient | null = null;
-  const getLlm = (): LlmClient => {
-    // 不强制 thinking 参数：部分网关（litellm/deepseek）会拒绝未知字段
-    if (!llm) llm = LlmClient.fromEnv(args.model);
-    return llm;
+  // 模型候选链：--model > MX_SUMMARY_MODEL > EVAL_MODEL > PI_MODEL > LlmClient 默认
+  // （网关常见 404/403 → 换下个模型；429/5xx → 退避重试同一模型）
+  const rawModels = (
+    args.model ??
+    process.env.MX_SUMMARY_MODEL ??
+    process.env.EVAL_MODEL ??
+    process.env.PI_MODEL ??
+    ""
+  )
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+  // 带上 provider 前缀的 ID（如 ubisoft-litellm/x）直连网关会 403：同时试去掉前缀的裸名
+  const modelList: string[] = [];
+  for (const m of rawModels) {
+    if (!modelList.includes(m)) modelList.push(m);
+    const bare = m.includes("/") ? m.slice(m.lastIndexOf("/") + 1) : "";
+    if (bare !== "" && !modelList.includes(bare)) modelList.push(bare);
+  }
+  const clients = new Map<string, LlmClient>();
+  const resolvedBase = await resolveSummaryBase();
+  const getLlm = (model?: string): LlmClient => {
+    const key = model ?? "";
+    let c = clients.get(key);
+    if (!c) {
+      const effort = process.env.MX_SUMMARY_REASONING ?? "low";
+      c = resolvedBase
+        ? new LlmClient(resolvedBase.base, resolvedBase.key, model ?? resolvedBase.model, { reasoningEffort: effort })
+        : LlmClient.fromEnv(model, { reasoningEffort: effort });
+      clients.set(key, c);
+    }
+    return c;
+  };
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+  /** 调一次摘要模型：模型链轮换（404/403/400 换下个模型）；LlmClient 自带 429/5xx 退避重试 */
+  const callSummary = async (
+    promptText: string,
+    maxTokens = 3000,
+  ): Promise<{ raw: string } | { error: string }> => {
+    const chain = modelList.length > 0 ? modelList : [undefined];
+    let last = "未知错误";
+    for (const model of chain) {
+      try {
+        return { raw: await getLlm(model).chat(SUMMARY_SYSTEM_PROMPT, promptText, maxTokens) };
+      } catch (e: any) {
+        last = String(e?.message ?? e);
+        const transient = /\b(429|500|502|503|504)\b|No deployments available|InternalServerError|aborted|timed? ?out/i.test(last);
+        // 瞬时错误：本模型已有内部退避过，换下个模型再试一轮
+        if (!transient) continue;
+        await sleep(2000);
+      }
+    }
+    return { error: last };
   };
 
   let briefCount = 0;
@@ -278,12 +370,23 @@ async function main(): Promise<void> {
       return;
     }
     try {
-      const raw = await getLlm().chat(SUMMARY_SYSTEM_PROMPT, material.promptText, 1500);
-      const parsed = parseSummaryResponse(raw, material.validEpisodeIds);
+      const res = await callSummary(material.promptText);
+      if ("error" in res) {
+        llmFail++;
+        mf.releaseSessionClaim(p.row.id);
+        console.warn(`  ✗ ${p.row.id.slice(0, 8)} LLM ${res.error.slice(0, 150)}`);
+        return;
+      }
+      let parsed = parseSummaryResponse(res.raw, material.validEpisodeIds);
+      if (!parsed) {
+        // 思考型模型可能把 token 预算烧在推理上导致 JSON 截断：放大预算重试一次
+        const retry = await callSummary(material.promptText, 8000);
+        if (!("error" in retry)) parsed = parseSummaryResponse(retry.raw, material.validEpisodeIds);
+      }
       if (!parsed) {
         llmFail++;
         mf.releaseSessionClaim(p.row.id);
-        console.warn(`  ✗ ${p.row.id.slice(0, 8)} 模型输出无法解析`);
+        console.warn(`  ✗ ${p.row.id.slice(0, 8)} 模型输出无法解析：${res.raw.replace(/\s+/g, " ").slice(0, 220)}`);
         return;
       }
       const inserted = mf.completeSessionSummary({
@@ -322,7 +425,16 @@ async function main(): Promise<void> {
   console.log("\n=== 汇总 ===");
   console.log(`会话总数 ${sessions.length} · 微型短路 ${briefCount} · LLM 成功 ${llmOk} · 失败 ${llmFail}`);
   console.log(`新增 Inbox 候选 ${newCandidates} 条（/memory inbox 或 UI 审阅）`);
-  if (llm) console.log(llm.usageLine());
+  if (clients.size > 0) {
+    const u = { calls: 0, prompt: 0, completion: 0, total: 0 };
+    for (const c of clients.values()) {
+      u.calls += c.usage.calls;
+      u.prompt += c.usage.promptTokens;
+      u.completion += c.usage.completionTokens;
+      u.total += c.usage.totalTokens;
+    }
+    console.log(`LLM 调用 ${u.calls} 次 · prompt ${u.prompt} · completion ${u.completion} · 合计 ${u.total} tokens`);
+  }
 }
 
 // 仅在作为脚本直接执行时跑主流程（被 import 时不产生副作用）

@@ -87,11 +87,23 @@ async function callModel(ctx: any, promptText: string): Promise<string | null> {
   const model = pickSummaryModel(ctx);
   const registry = ctx?.modelRegistry;
   if (!model || typeof registry?.complete !== "function") return null;
-  const res = await registry.complete(
+  const args = [
     model,
     { systemPrompt: SUMMARY_SYSTEM_PROMPT, messages: [{ role: "user", content: promptText, timestamp: Date.now() }] },
-    { temperature: 0, maxTokens: 1500 },
-  );
+    // reasoning_effort=low：deepseek-v4 系默认大量思考，短上限会把正文截成空串
+    { temperature: 0, maxTokens: 2500, samplingParams: { reasoning_effort: "low" } },
+  ] as const;
+
+  // 网关偶发 429/5xx：退避重试一次；404/403（模型不存在/无权限）不重试
+  let res: any;
+  try {
+    res = await registry.complete(...args);
+  } catch (e: any) {
+    const msg = String(e?.message ?? e);
+    if (!/\b(429|500|502|503|504)\b|No deployments available|InternalServerError|timeout/i.test(msg)) throw e;
+    await new Promise((r) => setTimeout(r, 2000));
+    res = await registry.complete(...args);
+  }
   const blocks = Array.isArray(res?.content) ? res.content : [];
   const text = blocks
     .filter((b: any) => b?.type === "text")

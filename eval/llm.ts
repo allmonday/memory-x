@@ -20,15 +20,26 @@ export class LlmClient {
   readonly model: string;
   /** thinking 控制：auto=服务端默认；off=显式关闭；on=显式开启（仅发参数时的差异，on 等同 auto） */
   private readonly thinking: "auto" | "off";
+  /** 推理强度：部分模型（deepseek-v4 系）默认大量思考，短输出会被 length 截成空串 */
+  private readonly reasoningEffort: string | null;
 
-  constructor(base: string, key: string, model: string, opts?: { thinking?: "auto" | "off" }) {
+  constructor(
+    base: string,
+    key: string,
+    model: string,
+    opts?: { thinking?: "auto" | "off"; reasoningEffort?: string | null },
+  ) {
     this.base = base;
     this.key = key;
     this.model = model;
     this.thinking = opts?.thinking ?? "auto";
+    this.reasoningEffort = opts?.reasoningEffort ?? null;
   }
 
-  static fromEnv(modelOverride?: string, opts?: { thinking?: "auto" | "off" }): LlmClient {
+  static fromEnv(
+    modelOverride?: string,
+    opts?: { thinking?: "auto" | "off"; reasoningEffort?: string | null },
+  ): LlmClient {
     const zai = process.env.ZAI_CODING_CN_API_KEY;
     const gateway = process.env.PI_RUNTIME_GATEWAY_URL ?? "https://llm.ubichat.ubisoft.org";
     const base =
@@ -53,7 +64,10 @@ export class LlmClient {
         "缺少 LLM 密钥：设置 EVAL_API_KEY、LITELLM_API_KEY、ZAI_CODING_CN_API_KEY 或 OPENAI_API_KEY",
       );
     const thinking = opts?.thinking ?? (process.env.EVAL_THINKING === "disabled" ? "off" : "auto");
-    return new LlmClient(base.replace(/\/+$/, ""), key, model, { thinking });
+    return new LlmClient(base.replace(/\/+$/, ""), key, model, {
+      thinking,
+      reasoningEffort: opts?.reasoningEffort ?? process.env.EVAL_REASONING_EFFORT ?? null,
+    });
   }
 
   async chat(system: string, user: string, maxTokens = 4000): Promise<string> {
@@ -68,8 +82,11 @@ export class LlmClient {
     };
     // EVAL_THINKING=disabled → 关闭深度思考（glm 系列直出，延迟/token 大幅下降）
     if (this.thinking === "off") body.thinking = { type: "disabled" };
+    if (this.reasoningEffort) body.reasoning_effort = this.reasoningEffort;
     // 网络重试：千次级长跑必需（ECONNRESET/超时/429/5xx）
     const delays = [2000, 8000, 30000, 60000];
+    // 单请求硬超时：网关挂死时不能无限等（默认 120s，可用 EVAL_LLM_TIMEOUT_MS 调）
+    const timeoutMs = Number(process.env.EVAL_LLM_TIMEOUT_MS ?? 120000) || 120000;
     let lastErr: unknown;
     for (let attempt = 0; attempt <= delays.length; attempt++) {
       try {
@@ -77,6 +94,7 @@ export class LlmClient {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${this.key}` },
           body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
         });
         if (res.ok) {
           const d = (await res.json()) as {
