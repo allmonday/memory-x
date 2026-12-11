@@ -50,6 +50,12 @@ test("UI server：页面与各 API 端点", async () => {
   const ping = await (await fetch(`${url}/api/ping`)).json();
   assert.equal(ping.latest, 2);
 
+  // 版本探针：启动器靠它识别「端口上跑的是旧代码」
+  const health = await (await fetch(`${url}/api/health`)).json();
+  assert.equal(health.ok, true);
+  assert.ok(health.features.includes("sessions"));
+  assert.ok(health.features.includes("inbox"));
+
   assert.equal((await fetch(`${url}/api/nope`)).status, 404);
 
   server.close();

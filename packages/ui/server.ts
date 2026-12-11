@@ -143,6 +143,15 @@ export async function startUiServer(mfFactory: () => Promise<MemoryFile>, opts: 
         return json(res, 200, { latest: mf.listRevisions(1)[0]?.id ?? 0 });
       }
 
+      // 版本探针：前端/启动器用它判断「端口上跑的是不是旧代码」
+      if (url.pathname === "/api/health") {
+        return json(res, 200, {
+          ok: true,
+          features: ["sessions", "inbox", "history-open"],
+          latest: mf.listRevisions(1)[0]?.id ?? 0,
+        });
+      }
+
       // ---------- 会话台账（Session Ledger）----------
       if (url.pathname === "/api/sessions") {
         const sessions = mf.listSessions({

@@ -29,8 +29,14 @@ const openBrowser = (url: string) => {
   if (!noOpen) exec(`${openCmd} ${url}`, () => {});
 };
 
-// 单实例：端口已有响应则复用它，不再新起进程
+// 单实例：端口已有响应则复用它，不再新起进程（但要能识别「跑的是旧代码」）
 const existing = await probeUi(host, port);
+if (existing === "stale") {
+  console.error(`✗ 端口 ${port} 上有旧版本的 UI 进程在跑（缺 /api/health），新功能会 404。`);
+  console.error(`  请先结束该进程（在其终端 Ctrl-C，或 kill 对应 pid），再重新启动。`);
+  console.error(`  提示：pid 可用 \`ss -ltnp | grep ${port}\` 查询。`);
+  process.exit(1);
+}
 if (existing) {
   console.log(`Memory X UI 已在运行：${existing}（需重启请先在该终端 Ctrl-C）`);
   openBrowser(existing);
@@ -42,13 +48,19 @@ console.log(`Memory X UI: ${url}  （${dir}）`);
 console.log("Ctrl-C 退出");
 openBrowser(url);
 
-async function probeUi(h: string, p: number): Promise<string | null> {
+async function probeUi(h: string, p: number): Promise<string | null | "stale"> {
   const url = `http://${h}:${p}`;
   try {
     const res = await fetch(`${url}/api/ping`, { signal: AbortSignal.timeout(800) });
-    if (res.ok) return url;
+    if (!res.ok) return null;
   } catch {
-    // 端口上没有在跑的 UI
+    return null; // 端口上没有在跑的 UI
   }
-  return null;
+  try {
+    const h2 = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(800) });
+    if (h2.ok) return url;
+  } catch {
+    // 忽略
+  }
+  return "stale";
 }

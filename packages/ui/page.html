@@ -216,6 +216,16 @@ async function api(path) {
   return r.json();
 }
 
+/** 把接口失败文案化：区分「旧版 UI 进程缺路由」与真错误，避免面板一片空白 */
+function uiFailHtml(e, path) {
+  const msg = String(e?.message ?? e);
+  if (/not found/i.test(msg) && (path.startsWith("/api/sessions") || path.startsWith("/api/inbox"))) {
+    return `<div class="empty">该 UI 服务是旧版本（缺 <code>${esc(path)}</code>）<br>
+      <span style="font-size:12px">请在旧终端 Ctrl-C 结束它，再重新启动：<code>/memory ui</code> 或 <code>node scripts/ui.ts</code></span></div>`;
+  }
+  return `<div class="empty">载入失败：${esc(msg)}</div>`;
+}
+
 // ---------- URL 状态持久化 ----------
 // #open=<JSON 路径数组>&node=<路径>：刷新/分享链接后保留展开态与当前节点
 let ACTIVE = null;
@@ -699,7 +709,14 @@ async function loadSessionsList() {
   if ($("#sess-project").value) params.set("cwd", $("#sess-project").value);
   const q = $("#sess-q").value.trim();
   if (q) params.set("q", q);
-  const d = await api(`/api/sessions?${params.toString()}`);
+  const path = `/api/sessions?${params.toString()}`;
+  let d;
+  try {
+    d = await api(path);
+  } catch (e) {
+    $("#session-list").innerHTML = uiFailHtml(e, path);
+    return;
+  }
   SESSIONS = d.sessions;
   setBadge(d.pendingTotal ?? 0);
   const sel = $("#sess-project");
@@ -743,7 +760,13 @@ async function showSession(id) {
   switchView("#v-sessions");
   const el = $("#v-sessions");
   el.innerHTML = `<div class="empty">载入中…</div>`;
-  const d = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  let d;
+  try {
+    d = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  } catch (e) {
+    el.innerHTML = uiFailHtml(e, `/api/sessions/${id}`);
+    return;
+  }
   const s = d.session;
   const start = parseUtc(s.startedAt);
   const end = parseUtc(s.endedAt);
@@ -786,7 +809,13 @@ async function showSession(id) {
 
 async function loadInbox() {
   const el = $("#v-inbox");
-  const d = await api("/api/inbox?status=pending");
+  let d;
+  try {
+    d = await api("/api/inbox?status=pending");
+  } catch (e) {
+    el.innerHTML = uiFailHtml(e, "/api/inbox");
+    return;
+  }
   setBadge(d.pendingTotal ?? 0);
   if (d.candidates.length === 0) {
     el.innerHTML = `<div class="empty">Inbox 为空 ✓ 没有待审记忆候选</div>`;
