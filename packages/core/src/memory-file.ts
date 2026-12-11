@@ -9,6 +9,14 @@ import { canonicalPathOf, resolvePath } from "./path.ts";
 import { effectiveSummary, summaryHash } from "./summary.ts";
 import { serializeSubtree } from "./serializer.ts";
 import { MemoryStore, ensureUids, leafHash, type Episode, type EvidenceRef, type ChangeRow, type HistoryRow } from "./store.ts";
+import {
+  withDate,
+  type CandidateOp,
+  type CandidateRow,
+  type CandidateStatus,
+  type SessionOutcome,
+  type SessionRow,
+} from "./sessions.ts";
 import { diffTrees, type TreeDiff } from "./tree-diff.ts";
 import type { MemoryNode, OpResult, Resolved } from "./types.ts";
 
@@ -200,11 +208,16 @@ export class MemoryFile {
     });
   }
 
-  async upsertNode(path: string, leaf: string): Promise<OpResult> {
-    return this.mutate("upsert", path, (root) => {
-      const r = upsertNode(root, path, leaf);
-      return { changed: r.changed, path: r.resolvedPath };
-    });
+  async upsertNode(path: string, leaf: string, actor = "pi"): Promise<OpResult> {
+    return this.mutate(
+      "upsert",
+      path,
+      (root) => {
+        const r = upsertNode(root, path, leaf);
+        return { changed: r.changed, path: r.resolvedPath };
+      },
+      actor,
+    );
   }
 
   /**
@@ -212,16 +225,21 @@ export class MemoryFile {
    * match 不带日期尾巴也能命中；归一化后须**唯一**命中，否则不做任何改动（ok=false）——防误替换。
    * 旧值被替换后即从检索中消失；变更落 revisions 可回滚。
    */
-  async updateNode(path: string, match: string, leaf: string): Promise<OpResult> {
-    return this.mutate("update", path, (root) => {
-      const r = resolvePath(root, path, { fuzzy: true });
-      if (!r) return { ok: false, changed: false, path };
-      const m = stripDateMark(match);
-      const hits = r.node.leaves.filter((l) => stripDateMark(l) === m).length;
-      if (hits !== 1) return { ok: false, changed: false, path };
-      r.node.leaves = r.node.leaves.map((l) => (stripDateMark(l) === m ? leaf : l));
-      return { changed: true, path };
-    });
+  async updateNode(path: string, match: string, leaf: string, actor = "pi"): Promise<OpResult> {
+    return this.mutate(
+      "update",
+      path,
+      (root) => {
+        const r = resolvePath(root, path, { fuzzy: true });
+        if (!r) return { ok: false, changed: false, path };
+        const m = stripDateMark(match);
+        const hits = r.node.leaves.filter((l) => stripDateMark(l) === m).length;
+        if (hits !== 1) return { ok: false, changed: false, path };
+        r.node.leaves = r.node.leaves.map((l) => (stripDateMark(l) === m ? leaf : l));
+        return { changed: true, path };
+      },
+      actor,
+    );
   }
 
   async moveNode(from: string, to: string): Promise<OpResult> {
@@ -319,6 +337,171 @@ export class MemoryFile {
     return this.store.evidenceFor(path, leaf != null ? leafHash(leaf) : undefined);
   }
 
+  // ---------- 会话台账 / 候选收件箱门面 ----------
+
+  /** 写入/累加会话骨架（turn_end 每轮；纯 SQLite，不产生树版本） */
+  upsertSessionSkeleton(input: {
+    id: string;
+    name?: string | null;
+    cwd?: string | null;
+    startedAt?: string;
+    endedAt?: string;
+    addEvents?: number;
+    addUserTurns?: number;
+    modifiedFiles?: string[];
+    dirty?: boolean;
+  }): void {
+    this.store.upsertSessionSkeleton(input);
+  }
+
+  /** Pi 原生压缩摘要便车（session_compact） */
+  saveCompactionSummary(sessionId: string, summary: string, watermark: number): void {
+    this.store.saveCompactionSummary(sessionId, summary, watermark);
+  }
+
+  /** 原子抢占待摘要会话（租约 5 分钟） */
+  claimDirtySession(excludeSessionId?: string): SessionRow | null {
+    return this.store.claimDirtySession(excludeSessionId);
+  }
+
+  /** 原子抢占指定会话租约（5 分钟；防空闲防抖与手动 refresh 并发调模型） */
+  claimSessionById(sessionId: string): boolean {
+    return this.store.claimSessionById(sessionId);
+  }
+
+  /** 摘要成功落库（更新台账 + 去重插入候选） */
+  completeSessionSummary(input: {
+    sessionId: string;
+    title: string;
+    outcome: SessionOutcome;
+    summaryMd: string;
+    watermark: number;
+    candidates: Array<{
+      path: string;
+      op: CandidateOp;
+      matchLeaf: string | null;
+      fact: string;
+      fingerprint: string;
+      episodeId: number | null;
+      reason: string | null;
+    }>;
+  }): number {
+    return this.store.completeSessionSummary(input);
+  }
+
+  /** 释放摘要租约（失败时保留 dirty=1 等下次补算） */
+  releaseSessionClaim(sessionId: string): void {
+    this.store.releaseSessionClaim(sessionId);
+  }
+
+  listSessions(opts: { cwd?: string; date?: string; query?: string; limit?: number } = {}): Array<
+    SessionRow & { pendingCandidates: number }
+  > {
+    return this.store.listSessions(opts);
+  }
+
+  episodesForSession(sessionId: string): Episode[] {
+    return this.store.episodesForSession(sessionId);
+  }
+
+  maxEpisodeIdForSession(sessionId: string): number {
+    return this.store.maxEpisodeIdForSession(sessionId);
+  }
+
+  listEpisodeSessions(): Array<{ sessionId: string; startedAt: string; endedAt: string; events: number }> {
+    return this.store.listEpisodeSessions();
+  }
+
+  /** 单会话复盘卡：会话行 + 该会话候选 + 时间窗内树版本 */
+  getSessionDetail(idOrPrefix: string): {
+    session: SessionRow;
+    candidates: CandidateRow[];
+    revisions: Array<{ id: number; op: string; path: string | null; actor: string; detail: string | null; createdAt: string }>;
+  } | null {
+    const session = this.store.getSession(idOrPrefix);
+    if (!session) return null;
+    return {
+      session,
+      candidates: this.store.listCandidates({ sessionId: session.id, limit: 200 }),
+      revisions: this.store.listSessionRevisions(session.startedAt, session.endedAt),
+    };
+  }
+
+  // ---------- 候选收件箱（Inbox） ----------
+
+  listCandidates(
+    opts: { status?: CandidateStatus; sessionId?: string; limit?: number } = {},
+  ): Array<CandidateRow & { sessionTitle: string | null; sessionCwd: string | null }> {
+    return this.store.listCandidates(opts);
+  }
+
+  pendingCandidateCount(): number {
+    return this.store.pendingCandidateCount();
+  }
+
+  getCandidate(id: number): CandidateRow | null {
+    return this.store.getCandidate(id);
+  }
+
+  /** 忽略一条候选（不碰树） */
+  dismissCandidate(id: number): { ok: boolean; error?: string } {
+    const cand = this.store.getCandidate(id);
+    if (!cand) return { ok: false, error: "候选不存在" };
+    if (cand.status !== "pending") return { ok: false, error: "候选已处理" };
+    this.store.markCandidateResolved(id, "dismissed");
+    return { ok: true };
+  }
+
+  /**
+   * 确认一条候选入树（唯一需要“人确认后才写树”的入口）。
+   *
+   * `stamped`（含日期尾巴）只算一次：写叶子与挂 evidence 用**同一个**字符串，
+   * 保证 `leafHash(stamped)` 与落库叶子 100% 一致，溯源不断链。
+   */
+  async acceptCandidate(
+    id: number,
+    overrides: { path?: string; fact?: string; op?: CandidateOp; matchLeaf?: string | null } = {},
+  ): Promise<{ ok: boolean; error?: string; revision?: string | null; path?: string }> {
+    const cand = this.store.getCandidate(id);
+    if (!cand) return { ok: false, error: "候选不存在" };
+    if (cand.status !== "pending") return { ok: false, error: "候选已处理" };
+
+    const fact = (overrides.fact ?? cand.fact).trim();
+    if (fact === "") return { ok: false, error: "事实为空" };
+    const stamped = withDate(fact);
+    const targetPath = (overrides.path ?? cand.path).trim().replace(/^\/+|\/+$/g, "");
+    if (targetPath === "") return { ok: false, error: "目标路径为空" };
+    const op: CandidateOp = overrides.op ?? cand.op;
+    const matchLeaf = overrides.matchLeaf !== undefined ? overrides.matchLeaf : cand.matchLeaf;
+
+    let res: OpResult;
+    if (op === "update") {
+      if (matchLeaf == null || matchLeaf.trim() === "") {
+        return { ok: false, error: "update 需要 match_leaf（旧原文）" };
+      }
+      res = await this.updateNode(targetPath, matchLeaf, stamped, "inbox");
+      if (!res.ok) return { ok: false, error: `未在「${targetPath}」内唯一命中旧原文，可改为新增或修正 match` };
+    } else {
+      res = await this.upsertNode(targetPath, stamped, "inbox");
+    }
+
+    // 溯源：用同一个 stamped 算 hash，与落库叶子一致
+    const canonical = this.canonicalPath(res.path);
+    if (cand.episodeId != null) this.linkEvidence(canonical, stamped, [cand.episodeId]);
+
+    const revNum = res.revision != null ? Number(res.revision) : null;
+    this.store.markCandidateResolved(id, "accepted", Number.isFinite(revNum) ? revNum : null);
+    return { ok: true, revision: res.revision, path: canonical };
+  }
+
+  /** 把（可能带消歧/模糊的）路径规范化成树中真实物化路径 */
+  private canonicalPath(p: string): string {
+    this.reloadIfStale();
+    const r = resolvePath(this.root, p, { fuzzy: true });
+    if (!r) return p;
+    return canonicalPathOf(this.root, r.node) ?? p;
+  }
+
   // ---------- 变更审计（P3，从 undo log 派生） ----------
 
   listChanges(opts: { revisionId?: number; limit?: number } = {}): ChangeRow[] {
@@ -378,6 +561,7 @@ export class MemoryFile {
     op: string,
     path: string,
     apply: (root: MemoryNode) => { changed: boolean; path: string; ok?: boolean; detail?: string | null },
+    actor = "pi",
   ): Promise<OpResult> {
     return withDirLock(this.dir, async () => {
       this.reloadIfStale(); // 关键：应用前先对齐 DB（含他人写入）
@@ -397,7 +581,7 @@ export class MemoryFile {
         this.base = structuredClone(this.root);
         return { ok: true, path: res.path, revision: null, changed: false };
       }
-      const rev = this.store.commitRevision(op, res.path, res.detail ?? null, delta);
+      const rev = this.store.commitRevision(op, res.path, res.detail ?? null, delta, actor);
       this.store.rebuildFts(); // 派生索引
       this.base = structuredClone(this.root);
       this.loadedRevision = rev;

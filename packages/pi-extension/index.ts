@@ -27,10 +27,15 @@ import {
   serializeOutline,
   serializeSubtree,
   tocDigest,
+  withDate,
   type TreeOp,
 } from "../core/src/index.ts";
+import { installSummarizerHooks, recordSessionSkeleton, summarizeOneSession } from "./session-summarizer.ts";
 
-const MEMORY_DIR = process.env.MEMORY_X_DIR || join(homedir(), "memory-x", "memory");
+/** 记忆仓目录：每次调用都读 env（便于测试与多仓切换） */
+function memoryDir(): string {
+  return process.env.MEMORY_X_DIR || join(homedir(), "memory-x", "memory");
+}
 const SECTION_MAX_CHARS = 1600;
 const READ_MAX_CHARS = 6000;
 /** memory_history 单条历史值（叶子/标题/正文）的展示上限；超长截断标注总字数 */
@@ -99,19 +104,10 @@ export function anchorGuards(
 const WRITE_STYLE = "短句、一句一事、主动语态、术语一致、去修饰；保留人名/日期/数字/专有名词；原文或摘要重要时用引用块（> …）原样保留；事实行用与对话相同的语言书写（对话是英文就写英文，不要换语言）。";
 
 /** 新叶子末尾机械附加日期（已含则不重复）——时间锚点不依赖模型自觉；MEMORY_X_DATE 可显式指定“今天”（replay/测试用） */
-function withDate(leaf: string): string {
-  if (/←\s*\d{4}-\d{2}-\d{2}/.test(leaf)) return leaf;
-  const env = process.env.MEMORY_X_DATE;
-  let today: string;
-  if (env && /^\d{4}-\d{2}-\d{2}$/.test(env)) today = env;
-  else {
-    const d = new Date();
-    today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  }
-  return `${leaf} ← ${today}`;
-}
+/** 日期戳统一由 core 提供（写叶与挂 evidence 共用同一实现，防 hash 不一致） */
 
 let cache: MemoryFile | null = null;
+let cacheDir: string | null = null;
 
 // ---------- 采集（P4）状态 ----------
 let lastUserPrompt: string | null = null;
@@ -172,7 +168,11 @@ function gateTidyWrites(pi: any): void {
 }
 
 async function memory(): Promise<MemoryFile> {
-  if (!cache) cache = await MemoryFile.open(MEMORY_DIR);
+  const dir = memoryDir();
+  if (!cache || cacheDir !== dir) {
+    cache = await MemoryFile.open(dir);
+    cacheDir = dir;
+  }
   return cache;
 }
 
@@ -304,7 +304,69 @@ const pathParam = {
   description: "节点路径，如 工作/pi生态调研（兄弟重名用 项目[2] 消歧）",
 };
 
+// ---------- 会话台账展示（/memory sessions、memory_session）----------
+
+const OUTCOME_BADGE: Record<string, string> = {
+  resolved: "✓ 已解决",
+  in_progress: "⏳ 进行中",
+  exploratory: "🔍 调研",
+  brief: "· 简短",
+};
+
+function outcomeBadge(outcome: string): string {
+  return OUTCOME_BADGE[outcome] ?? outcome;
+}
+
+function shortId(id: string): string {
+  return id.slice(0, 8);
+}
+
+/** 项目短名：cwd 的最后一段（无 cwd 时标注未知） */
+function shortProject(cwd: string | null): string {
+  if (!cwd) return "（未知项目）";
+  const parts = cwd.split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? cwd;
+}
+
+function sessionLine(s: any): string {
+  return `${outcomeBadge(s.outcome)} ${shortId(s.id)} 「${s.title ?? "（未摘要）"}」 ${shortProject(s.cwd)} · ${s.userTurns} 轮${s.pendingCandidates > 0 ? ` · 待审 ${s.pendingCandidates}` : ""}`;
+}
+
+/** 单会话复盘卡片（CLI / 工具共用同一渲染） */
+function formatSessionCard(d: { session: any; candidates: any[]; revisions: any[] }): string {
+  const s = d.session;
+  const lines: string[] = [
+    `# ${s.title ?? "（未生成摘要）"}`,
+    `${outcomeBadge(s.outcome)} · ${s.events} 条事件 / ${s.userTurns} 轮用户输入${s.dirty ? " · ⏳ 待摘要" : ""}`,
+    `会话 ${shortId(s.id)}${s.name ? `（${s.name}）` : ""}`,
+    `时间 ${s.startedAt} → ${s.endedAt}（UTC）`,
+    `项目 ${s.cwd ?? "（未知）"}`,
+  ];
+  if (s.modifiedFiles.length > 0) {
+    const shown = s.modifiedFiles.slice(0, 12).join(", ");
+    lines.push(`改动文件 ${s.modifiedFiles.length} 个：${shown}${s.modifiedFiles.length > 12 ? ` …等 ${s.modifiedFiles.length} 个` : ""}`);
+  }
+  if (s.summaryMd) lines.push("", s.summaryMd);
+  if (d.candidates.length > 0) {
+    const pending = d.candidates.filter((c) => c.status === "pending").length;
+    lines.push("", `候选记忆（${pending} 条待审 / 共 ${d.candidates.length} 条）：`);
+    for (const c of d.candidates) {
+      lines.push(`- [${c.status}] ${c.path}｜${c.fact}${c.episodeId != null ? ` (ep#${c.episodeId})` : ""}`);
+    }
+  }
+  lines.push(
+    "",
+    d.revisions.length > 0
+      ? `该时段树版本：${d.revisions.map((r: any) => `#${r.id} ${r.op}`).join(", ")}`
+      : "该时段无树版本变更",
+  );
+  return lines.join("\n");
+}
+
 export default function memoryExtension(pi: any): void {
+  // ---------- 会话台账 / 摘要钩子（方案 M）----------
+  installSummarizerHooks(pi, { memory, toc: () => cachedToc });
+
   // ---------- 工具面 ----------
 
   pi.registerTool({
@@ -564,6 +626,46 @@ export default function memoryExtension(pi: any): void {
   });
 
   pi.registerTool({
+    name: "memory_session",
+    label: "查会话复盘",
+    description:
+      "查会话台账（Session Ledger）：给 id（或 id 前缀）返回该会话的复盘卡片（标题/状态/时间/项目/改动文件/三段正文/待审候选/该时段树版本）；省略 id 返回最近会话清单。",
+    promptSnippet: "查看历史会话复盘卡片",
+    promptGuidelines: [
+      "Use memory_session when the user asks what happened in an earlier session, or when you need to know which session produced a piece of memory.",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "可选：会话 ID 或前缀；省略则返回最近会话清单" },
+        project: { type: "string", description: "可选：按项目名/cwd 子串过滤" },
+        limit: { type: "number", description: "返回条数（默认 10）" },
+      },
+      required: [],
+    },
+    async execute(_toolCallId: string, params: { id?: string; project?: string; limit?: number }) {
+      const m = await memory();
+      const id = (params.id ?? "").trim();
+      if (id !== "") {
+        const d = m.getSessionDetail(id);
+        if (!d) return text(`未找到会话：${id}（可用 /memory sessions 查看清单）`);
+        return text(formatSessionCard(d));
+      }
+      const list = m.listSessions({ cwd: params.project, limit: params.limit ?? 10 });
+      if (list.length === 0) {
+        return text("暂无会话台账（会话在每轮结束后自动登记，摘要在空闲/启动时由 Flash 生成）");
+      }
+      const pending = m.pendingCandidateCount();
+      return text(
+        [
+          `会话清单（${list.length} 条，最近优先）${pending > 0 ? `；全局待审候选 ${pending} 条（/memory inbox）` : ""}：`,
+          ...list.map(sessionLine),
+        ].join("\n"),
+      );
+    },
+  });
+
+  pi.registerTool({
     name: "memory_evidence",
     label: "查记忆来源",
     description:
@@ -587,7 +689,17 @@ export default function memoryExtension(pi: any): void {
         const e = byId.get(id);
         return e ? `#${e.id} [${e.role}/${e.kind}] ${e.text.slice(0, 300)}` : `#${id}（事件已裁剪）`;
       });
-      return text(`来源事件（${ids.length} 条）：\n${lines.join("\n")}`);
+      // 顺带给出所属会话，便于一键跳到完整复盘
+      const sids = [...new Set(eps.map((e) => e.sessionId).filter((x): x is string => typeof x === "string" && x !== ""))];
+      const sessLines: string[] = [];
+      for (const sid of sids.slice(0, 3)) {
+        const d = m.getSessionDetail(sid);
+        if (d)
+          sessLines.push(
+            `所属会话：${shortId(d.session.id)}「${d.session.title ?? "（未摘要）"}」（${shortProject(d.session.cwd)}）— 可用 memory_session 查看完整复盘`,
+          );
+      }
+      return text(`来源事件（${ids.length} 条）：\n${lines.join("\n")}${sessLines.length > 0 ? `\n\n${sessLines.join("\n")}` : ""}`);
     },
   });
 
@@ -940,6 +1052,8 @@ export default function memoryExtension(pi: any): void {
         sessionId = null;
       }
       m.captureEpisodes(sessionId, entries);
+      // 台账骨架：纯同步 SQLite（< 1ms），不产生树版本；摘要由空闲/启动钩子异步补算
+      recordSessionSkeleton(m, sessionId, entries, ctx);
       // 仅在显式设了正数上限时才裁剪（0=永久保留；pruneEpisodes(0) 字面语义是全删，必须挡）
       if (EPISODE_MAX > 0 && m.countEpisodes() > EPISODE_MAX) m.pruneEpisodes(EPISODE_MAX);
     } catch {
@@ -967,7 +1081,7 @@ export default function memoryExtension(pi: any): void {
   };
 
   pi.registerCommand("memory", {
-    description: "Memory X：/memory 目录 | ui 只读浏览器视图 | tidy 整理（做梦）| lint 体检 | log 历史 | rollback <id> | commit 抽取 | changes 审计 | episodes 事件 | stats | dump",
+    description: "Memory X：/memory 目录 | sessions 会话台账 | session <id> 复盘 | inbox 审候选 | ui 只读浏览器视图 | tidy 整理（做梦）| lint 体检 | log 历史 | rollback <id> | commit 抽取 | changes 审计 | episodes 事件 | stats | dump",
     handler: async (args: string, ctx: any) => {
       const m = await memory();
       const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -988,9 +1102,9 @@ export default function memoryExtension(pi: any): void {
 
         // 未运行 → 在独立终端里拉起 standalone 进程（独立于本 session；Ctrl-C 关闭该终端即停）
         const script = join(REPO_ROOT, "scripts", "ui.ts");
-        const manual = `node ${script} --dir "${MEMORY_DIR}" --port ${port}`;
+        const manual = `node ${script} --dir "${memoryDir()}" --port ${port}`;
         const launched = await spawnUiInTerminal(
-          [process.execPath, script, "--dir", MEMORY_DIR, "--port", String(port)],
+          [process.execPath, script, "--dir", memoryDir(), "--port", String(port)],
           REPO_ROOT,
         );
         if (!launched) {
@@ -1068,6 +1182,106 @@ export default function memoryExtension(pi: any): void {
         }
         const lines = eps.map((e) => `#${e.id} [${e.role}/${e.kind}] ${e.text.slice(0, 80)}`);
         ctx.ui.notify(`最近事件（共 ${m.countEpisodes()} 条）：\n${lines.join("\n")}`, "info");
+        return;
+      }
+
+      if (tokens[0] === "sessions") {
+        const filter = tokens.slice(1).join(" ").trim();
+        const list = m.listSessions({ query: filter || undefined, limit: 20 });
+        if (list.length === 0) {
+          ctx.ui.notify(filter ? `没有匹配「${filter}」的会话` : "暂无会话台账", "info");
+          return;
+        }
+        ctx.ui.notify(
+          [
+            `最近会话（${list.length} 条，最近优先）：`,
+            ...list.map(sessionLine),
+            "",
+            "/memory session <id 前缀> 看复盘；/memory inbox 审候选",
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      if (tokens[0] === "session") {
+        const rest = tokens.slice(1);
+        const force = rest[0] === "refresh";
+        const key = (force ? rest[1] : rest[0]) ?? "";
+        if (key === "") {
+          ctx.ui.notify("用法：/memory session <id 前缀>｜/memory session refresh <id 前缀>", "warning");
+          return;
+        }
+        const d = m.getSessionDetail(key);
+        if (!d) {
+          ctx.ui.notify(`未找到会话：${key}`, "warning");
+          return;
+        }
+        if (force) {
+          if (!m.claimSessionById(d.session.id)) {
+            ctx.ui.notify(`会话 ${shortId(d.session.id)} 正在后台生成复盘，请稍后再试`, "info");
+            return;
+          }
+          ctx.ui.notify(`正在重算 ${shortId(d.session.id)} 的复盘…`, "info");
+          const res = await summarizeOneSession(m, d.session.id, ctx, { force: true, toc: cachedToc });
+          if (!res.ok) {
+            ctx.ui.notify(`重算失败：${res.error}`, "error");
+            return;
+          }
+          const d2 = m.getSessionDetail(key);
+          ctx.ui.notify(d2 ? formatSessionCard(d2) : "重算完成", "info");
+          return;
+        }
+        ctx.ui.notify(formatSessionCard(d), "info");
+        return;
+      }
+
+      if (tokens[0] === "inbox") {
+        const pending = m.listCandidates({ status: "pending", limit: 50 });
+        if (pending.length === 0) {
+          ctx.ui.notify("Inbox 为空 ✓ 没有待审候选", "info");
+          return;
+        }
+        if (ctx.hasUI === false) {
+          ctx.ui.notify(
+            [
+              `待审候选（${pending.length} 条）：`,
+              ...pending.map((c) => `#${c.id} ${c.path}｜${c.fact}`),
+              "",
+              "（终端 UI 可用时在此逐条确认；或打开 UI：/memory ui）",
+            ].join("\n"),
+            "info",
+          );
+          return;
+        }
+        for (const c of pending) {
+          const head = [
+            `#${c.id} → ${c.path}`,
+            c.fact,
+            c.reason ? `理由：${c.reason}` : null,
+            c.episodeId != null ? `来源：ep#${c.episodeId}` : null,
+            `会话：${shortId(c.sessionId)}`,
+          ]
+            .filter(Boolean)
+            .join("\n");
+          const pick = await ctx.ui.select(head, ["✓ 确认入树", "× 忽略", "退出审阅"]);
+          if (!pick || pick === "退出审阅") return;
+          if (pick === "× 忽略") {
+            const r = m.dismissCandidate(c.id);
+            ctx.ui.notify(r.ok ? `已忽略 #${c.id}` : `忽略失败：${r.error}`, r.ok ? "info" : "error");
+            continue;
+          }
+          const res = await m.acceptCandidate(c.id);
+          if (!res.ok) {
+            ctx.ui.notify(`入树失败：${res.error}`, "error");
+            continue;
+          }
+          invalidateToc();
+          ctx.ui.notify(
+            res.revision ? `已入树 ${res.path}（版本 #${res.revision}）` : `已存在，无需写入：${res.path}`,
+            "info",
+          );
+        }
         return;
       }
 
@@ -1171,7 +1385,7 @@ export default function memoryExtension(pi: any): void {
 
       if (tokens[0] === "stats") {
         const s = collectStats(m.root);
-        ctx.ui.notify(`节点 ${s.nodes} / 叶子 ${s.leaves} / 深度 ${s.depth} · ${MEMORY_DIR}`, "info");
+        ctx.ui.notify(`节点 ${s.nodes} / 叶子 ${s.leaves} / 深度 ${s.depth} · ${memoryDir()}`, "info");
         return;
       }
 
@@ -1188,7 +1402,7 @@ export default function memoryExtension(pi: any): void {
         return;
       }
 
-      ctx.ui.notify(`记忆目录（${MEMORY_DIR}）：\n${tocDigest(m.root)}`, "info");
+      ctx.ui.notify(`记忆目录（${memoryDir()}）：\n${tocDigest(m.root)}`, "info");
     },
   });
 }

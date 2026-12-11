@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { MemoryNode } from "./types.ts";
+import type { CandidateOp, CandidateRow, CandidateStatus, SessionOutcome, SessionRow } from "./sessions.ts";
 
 /** 停用词：高频虚词/疑问代词——尤其是双字词会经 LIKE 兜底匹配一切，必须过滤 */
 const STOPWORDS = new Set([
@@ -105,6 +106,53 @@ CREATE TABLE IF NOT EXISTS leaf_changes(
   PRIMARY KEY(revision_id, leaf_uid)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_leaf_changes_node ON leaf_changes(node_uid, revision_id);
+`;
+
+/**
+ * 会话台账（sessions）+ 候选记忆收件箱（memory_candidates）。
+ * 与记忆树**完全独立**：这两张表的写入不产生 revision、不触发 rebuildFts、不参与 undo。
+ * 单独抽成常量以便 `migrate()` 显式再跑一次（老库平滑升级）。
+ */
+const SESSIONS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sessions(
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  title TEXT,
+  cwd TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT NOT NULL,
+  events INTEGER NOT NULL DEFAULT 0,
+  user_turns INTEGER NOT NULL DEFAULT 0,
+  modified_files TEXT NOT NULL DEFAULT '[]',
+  outcome TEXT NOT NULL DEFAULT 'in_progress',
+  summary_md TEXT,
+  compaction_summary TEXT,
+  compaction_watermark INTEGER NOT NULL DEFAULT 0,
+  summary_watermark INTEGER NOT NULL DEFAULT 0,
+  dirty INTEGER NOT NULL DEFAULT 1,
+  summarizing_since TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_ended ON sessions(ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd, ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_dirty ON sessions(dirty, ended_at DESC);
+CREATE TABLE IF NOT EXISTS memory_candidates(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  op TEXT NOT NULL DEFAULT 'add',
+  match_leaf TEXT,
+  fact TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  episode_id INTEGER,
+  reason TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  accepted_revision_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT,
+  UNIQUE(session_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_candidates_status ON memory_candidates(status, created_at DESC);
 `;
 
 interface NodeRow {
@@ -318,6 +366,126 @@ export interface SearchHit {
   summary: string;
 }
 
+/** 会话台账列（SELECT 用；与 SessionDbRow 对齐） */
+const SESSION_COLS =
+  "id, name, title, cwd, started_at, ended_at, events, user_turns, modified_files, outcome, summary_md, compaction_summary, compaction_watermark, summary_watermark, dirty, summarizing_since, updated_at";
+const SESSION_COLS_PREFIXED = SESSION_COLS.split(", ")
+  .map((c) => `s.${c}`)
+  .join(", ");
+/** 候选收件箱列 */
+const CANDIDATE_COLS =
+  "id, session_id, path, op, match_leaf, fact, fingerprint, episode_id, reason, status, accepted_revision_id, created_at, resolved_at";
+const CANDIDATE_COLS_PREFIXED = CANDIDATE_COLS.split(", ")
+  .map((c) => `c.${c}`)
+  .join(", ");
+
+interface SessionDbRow {
+  id: string;
+  name: string | null;
+  title: string | null;
+  cwd: string | null;
+  started_at: string;
+  ended_at: string;
+  events: number;
+  user_turns: number;
+  modified_files: string;
+  outcome: string;
+  summary_md: string | null;
+  compaction_summary: string | null;
+  compaction_watermark: number;
+  summary_watermark: number;
+  dirty: number;
+  summarizing_since: string | null;
+  updated_at: string;
+}
+
+interface CandidateDbRow {
+  id: number;
+  session_id: string;
+  path: string;
+  op: string;
+  match_leaf: string | null;
+  fact: string;
+  fingerprint: string;
+  episode_id: number | null;
+  reason: string | null;
+  status: string;
+  accepted_revision_id: number | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+/** 当前 UTC 时间（与 SQLite `datetime('now')` 同格式：`YYYY-MM-DD HH:MM:SS`） */
+function utcNow(): string {
+  return new Date().toISOString().slice(0, 19).replace("T", " ");
+}
+
+/** 当地日历日 → UTC 文本区间 [start, end)（created_at 存 UTC；复刻 dayDigest 的口径） */
+function utcDayRange(date: string): [string, string] {
+  const start = new Date(`${date}T00:00:00`); // 无时区后缀 = 本地时间
+  const end = new Date(start.getTime() + 86_400_000);
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  const f = (d: Date): string =>
+    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+  return [f(start), f(end)];
+}
+
+function mergeUnique(a: string[], b: string[]): string[] {
+  const out = [...a];
+  for (const x of b) if (x !== "" && !out.includes(x)) out.push(x);
+  return out;
+}
+
+function parseJsonArray(s: string | null): string[] {
+  if (s == null || s === "") return [];
+  try {
+    const v = JSON.parse(s) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapSessionRow(r: SessionDbRow): SessionRow {
+  return {
+    id: r.id,
+    name: r.name,
+    title: r.title,
+    cwd: r.cwd,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    events: r.events,
+    userTurns: r.user_turns,
+    modifiedFiles: parseJsonArray(r.modified_files),
+    outcome: r.outcome as SessionOutcome,
+    summaryMd: r.summary_md,
+    compactionSummary: r.compaction_summary,
+    compactionWatermark: r.compaction_watermark,
+    summaryWatermark: r.summary_watermark,
+    dirty: r.dirty === 1,
+    summarizingSince: r.summarizing_since,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapCandidateRow(r: CandidateDbRow): CandidateRow {
+  return {
+    id: r.id,
+    sessionId: r.session_id,
+    path: r.path,
+    op: r.op as CandidateOp,
+    matchLeaf: r.match_leaf,
+    fact: r.fact,
+    fingerprint: r.fingerprint,
+    episodeId: r.episode_id,
+    reason: r.reason,
+    status: r.status as CandidateStatus,
+    acceptedRevisionId: r.accepted_revision_id,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at,
+  };
+}
+
 /**
  * SQLite 存储层（B 案）：nodes 表为操作真相源。
  * 每个节点带稳定 uid（跨版本寻址，不随路径变化）与物化完整链路 path
@@ -339,6 +507,7 @@ export class MemoryStore {
     this.db.exec("PRAGMA journal_mode=WAL");
     this.db.exec("PRAGMA foreign_keys=ON");
     this.db.exec(SCHEMA);
+    this.db.exec(SESSIONS_SCHEMA);
     this.migrate();
   }
 
@@ -352,6 +521,8 @@ export class MemoryStore {
    * CREATE TABLE IF NOT EXISTS 不会改已存在的表，故结构变更都在此处显式处理。
    */
   private migrate(): void {
+    // 会话台账 / 候选收件箱：老库补建（与树完全独立，不产生 revision）
+    this.db.exec(SESSIONS_SCHEMA);
     let destructive = false;
     const nodeCols = this.columns("nodes");
     if (!nodeCols.has("summary")) this.db.exec("ALTER TABLE nodes ADD COLUMN summary TEXT");
@@ -1922,6 +2093,346 @@ export class MemoryStore {
       toolName: r.tool_name,
       createdAt: r.created_at,
     }));
+  }
+
+  // ---------- 会话台账 sessions ----------
+
+  /** 写入/累加会话骨架（turn_end 每轮调用，纯同步 SQLite，不产生 revision） */
+  upsertSessionSkeleton(input: {
+    id: string;
+    name?: string | null;
+    cwd?: string | null;
+    startedAt?: string;
+    endedAt?: string;
+    addEvents?: number;
+    addUserTurns?: number;
+    modifiedFiles?: string[];
+    dirty?: boolean;
+  }): void {
+    const cur = this.rawSession(input.id);
+    const now = utcNow();
+    const addEvents = Math.max(0, Math.floor(input.addEvents ?? 0));
+    const addTurns = Math.max(0, Math.floor(input.addUserTurns ?? 0));
+    const merged = mergeUnique(cur?.modifiedFiles ?? [], input.modifiedFiles ?? []);
+    const startedAt = cur ? [cur.startedAt, input.startedAt ?? now].sort()[0]! : (input.startedAt ?? now);
+    const endedAt = cur ? [cur.endedAt, input.endedAt ?? now].sort().at(-1)! : (input.endedAt ?? now);
+    const nextName = input.name !== undefined ? input.name : (cur?.name ?? null);
+    const nextCwd = input.cwd !== undefined ? input.cwd : (cur?.cwd ?? null);
+    this.db
+      .prepare(
+        `INSERT INTO sessions(id, name, cwd, started_at, ended_at, events, user_turns, modified_files, dirty, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           cwd = COALESCE(excluded.cwd, sessions.cwd),
+           started_at = excluded.started_at,
+           ended_at = excluded.ended_at,
+           events = excluded.events,
+           user_turns = excluded.user_turns,
+           modified_files = excluded.modified_files,
+           dirty = excluded.dirty,
+           updated_at = datetime('now')`,
+      )
+      .run(
+        input.id,
+        nextName,
+        nextCwd,
+        startedAt,
+        endedAt,
+        (cur?.events ?? 0) + addEvents,
+        (cur?.userTurns ?? 0) + addTurns,
+        JSON.stringify(merged),
+        input.dirty === false ? 0 : 1,
+      );
+  }
+
+  /** Pi 原生压缩摘要便车：存摘要与水位（水位 = 当前会话最大 episode id） */
+  saveCompactionSummary(sessionId: string, summary: string, watermark: number): void {
+    const cur = this.rawSession(sessionId);
+    const now = utcNow();
+    if (!cur) {
+      this.upsertSessionSkeleton({ id: sessionId, startedAt: now, endedAt: now });
+    }
+    this.db
+      .prepare(
+        `UPDATE sessions SET compaction_summary = ?, compaction_watermark = ?, dirty = 1, updated_at = datetime('now') WHERE id = ?`,
+      )
+      .run(summary, Math.max(0, Math.floor(watermark)), sessionId);
+  }
+
+  /**
+   * 原子抢占一个待摘要会话（租约 5 分钟，防多进程重复调模型）。
+   * 命中即写入 `summarizing_since`，调用方失败时须 `releaseSessionClaim`。
+   */
+  claimDirtySession(excludeSessionId?: string): SessionRow | null {
+    const exclude = excludeSessionId ?? null;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT ${SESSION_COLS} FROM sessions
+           WHERE dirty = 1
+             AND (? IS NULL OR id != ?)
+             AND (summarizing_since IS NULL OR summarizing_since < datetime('now','-5 minutes'))
+           ORDER BY ended_at DESC LIMIT 1`,
+        )
+        .get(exclude, exclude) as SessionDbRow | undefined;
+      if (!row) {
+        this.db.exec("COMMIT");
+        return null;
+      }
+      this.db.prepare("UPDATE sessions SET summarizing_since = datetime('now') WHERE id = ?").run(row.id);
+      this.db.exec("COMMIT");
+      return mapSessionRow(row);
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /** 摘要成功落库：更新正文/水位并清租约，候选按 `UNIQUE(session_id, fingerprint)` 去重插入 */
+  completeSessionSummary(input: {
+    sessionId: string;
+    title: string;
+    outcome: SessionOutcome;
+    summaryMd: string;
+    watermark: number;
+    candidates: Array<{
+      path: string;
+      op: CandidateOp;
+      matchLeaf: string | null;
+      fact: string;
+      fingerprint: string;
+      episodeId: number | null;
+      reason: string | null;
+    }>;
+  }): number {
+    let inserted = 0;
+    const wm = Math.max(0, Math.floor(input.watermark));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // 水位竞态保护：若摘要飞行期间又有新 episode 落库（MAX(id) > wm），保留 dirty=1 等下一轮补算
+      this.db
+        .prepare(
+          `UPDATE sessions SET title = ?, outcome = ?, summary_md = ?, summary_watermark = ?,
+             dirty = CASE WHEN (SELECT COALESCE(MAX(id), 0) FROM episodes WHERE session_id = sessions.id) > ? THEN 1 ELSE 0 END,
+             summarizing_since = NULL, updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .run(input.title, input.outcome, input.summaryMd, wm, wm, input.sessionId);
+      const stmt = this.db.prepare(
+        `INSERT OR IGNORE INTO memory_candidates(session_id, path, op, match_leaf, fact, fingerprint, episode_id, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const c of input.candidates) {
+        const info = stmt.run(
+          input.sessionId,
+          c.path,
+          c.op,
+          c.matchLeaf,
+          c.fact,
+          c.fingerprint,
+          c.episodeId,
+          c.reason,
+        );
+        inserted += Number(info.changes ?? 0);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return inserted;
+  }
+
+  /**
+   * 原子抢占指定待摘要会话（空闲防抖 / 手动 refresh 用；防多入口并发调模型）。
+   * 若已被抢占且租约未超 5 分钟则返回 `false`。
+   */
+  claimSessionById(sessionId: string): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const info = this.db
+        .prepare(
+          `UPDATE sessions SET summarizing_since = datetime('now')
+           WHERE id = ? AND (summarizing_since IS NULL OR summarizing_since < datetime('now','-5 minutes'))`,
+        )
+        .run(sessionId);
+      this.db.exec("COMMIT");
+      return Number(info.changes ?? 0) > 0;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /** 释放租约（保留 dirty=1，等下次补算） */
+  releaseSessionClaim(sessionId: string): void {
+    this.db.prepare("UPDATE sessions SET summarizing_since = NULL WHERE id = ?").run(sessionId);
+  }
+
+  /** 会话清单（带待审候选数），按结束时间倒序 */
+  listSessions(
+    opts: { cwd?: string; date?: string; query?: string; limit?: number } = {},
+  ): Array<SessionRow & { pendingCandidates: number }> {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 20));
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts.cwd) {
+      clauses.push("s.cwd LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(opts.cwd)}%`);
+    }
+    if (opts.date) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(opts.date)) throw new Error(`日期格式应为 YYYY-MM-DD：${opts.date}`);
+      const [start, end] = utcDayRange(opts.date);
+      clauses.push("s.ended_at >= ? AND s.started_at < ?");
+      params.push(start, end);
+    }
+    if (opts.query) {
+      clauses.push("(s.name LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\' OR s.cwd LIKE ? ESCAPE '\\')");
+      const q = `%${escapeLike(opts.query)}%`;
+      params.push(q, q, q);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT ${SESSION_COLS_PREFIXED},
+                (SELECT COUNT(*) FROM memory_candidates c WHERE c.session_id = s.id AND c.status = 'pending') AS pending
+         FROM sessions s ${where} ORDER BY s.ended_at DESC, s.id DESC LIMIT ?`,
+      )
+      .all(...params, limit) as Array<SessionDbRow & { pending: number }>;
+    return rows.map((r) => ({ ...mapSessionRow(r), pendingCandidates: r.pending }));
+  }
+
+  /** 按精确 id 或唯一前缀查会话 */
+  getSession(idOrPrefix: string): SessionRow | null {
+    const key = idOrPrefix.trim();
+    if (key === "") return null;
+    const exact = this.rawSession(key);
+    if (exact) return exact;
+    const row = this.db
+      .prepare(`SELECT ${SESSION_COLS} FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY ended_at DESC LIMIT 1`)
+      .get(`${escapeLike(key)}%`) as SessionDbRow | undefined;
+    return row ? mapSessionRow(row) : null;
+  }
+
+  /** 该会话已采集的最大 episode id（0 = 无） */
+  maxEpisodeIdForSession(sessionId: string): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS n FROM episodes WHERE session_id = ?").get(sessionId) as {
+      n: number;
+    };
+    return row.n;
+  }
+
+  /** 该会话全量 episode（按 id 升序，不截断） */
+  episodesForSession(sessionId: string): Episode[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, session_id, seq, role, kind, text, tool_name, created_at FROM episodes WHERE session_id = ? ORDER BY id ASC",
+      )
+      .all(sessionId) as Array<{
+      id: number;
+      session_id: string | null;
+      seq: number;
+      role: string;
+      kind: string;
+      text: string;
+      tool_name: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.session_id,
+      seq: r.seq,
+      role: r.role,
+      kind: r.kind,
+      text: r.text,
+      toolName: r.tool_name,
+      createdAt: r.created_at,
+    }));
+  }
+
+  /** 会话全部元数据（供回填脚本对账：session_id 起点/终点/事件数） */
+  listEpisodeSessions(): Array<{ sessionId: string; startedAt: string; endedAt: string; events: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT session_id AS sid, MIN(created_at) AS started, MAX(created_at) AS ended, COUNT(*) AS events
+         FROM episodes WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY MIN(id)`,
+      )
+      .all() as Array<{ sid: string; started: string; ended: string; events: number }>;
+    return rows.map((r) => ({ sessionId: r.sid, startedAt: r.started, endedAt: r.ended, events: r.events }));
+  }
+
+  /** 会话时间窗内产生的树版本（左栏会话 ↔ 右栏版本对照） */
+  listSessionRevisions(
+    startedAt: string,
+    endedAt: string,
+  ): Array<{ id: number; op: string; path: string | null; actor: string; detail: string | null; createdAt: string }> {
+    const rows = this.db
+      .prepare(
+        "SELECT id, op, path, actor, detail, created_at FROM revisions WHERE created_at >= ? AND created_at <= ? ORDER BY id ASC",
+      )
+      .all(startedAt, endedAt) as Array<{
+      id: number;
+      op: string;
+      path: string | null;
+      actor: string;
+      detail: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({ id: r.id, op: r.op, path: r.path, actor: r.actor, detail: r.detail, createdAt: r.created_at }));
+  }
+
+  // ---------- 候选记忆收件箱 memory_candidates ----------
+
+  listCandidates(
+    opts: { status?: CandidateStatus; sessionId?: string; limit?: number } = {},
+  ): Array<CandidateRow & { sessionTitle: string | null; sessionCwd: string | null }> {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 100));
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts.status) {
+      clauses.push("c.status = ?");
+      params.push(opts.status);
+    }
+    if (opts.sessionId) {
+      clauses.push("c.session_id = ?");
+      params.push(opts.sessionId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT ${CANDIDATE_COLS_PREFIXED}, s.title AS s_title, s.cwd AS s_cwd
+         FROM memory_candidates c LEFT JOIN sessions s ON s.id = c.session_id
+         ${where} ORDER BY c.id DESC LIMIT ?`,
+      )
+      .all(...params, limit) as Array<CandidateDbRow & { s_title: string | null; s_cwd: string | null }>;
+    return rows.map((r) => ({ ...mapCandidateRow(r), sessionTitle: r.s_title, sessionCwd: r.s_cwd }));
+  }
+
+  pendingCandidateCount(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM memory_candidates WHERE status = 'pending'").get() as {
+      n: number;
+    };
+    return row.n;
+  }
+
+  getCandidate(id: number): CandidateRow | null {
+    const row = this.db.prepare(`SELECT ${CANDIDATE_COLS} FROM memory_candidates WHERE id = ?`).get(id) as
+      | CandidateDbRow
+      | undefined;
+    return row ? mapCandidateRow(row) : null;
+  }
+
+  markCandidateResolved(id: number, status: "accepted" | "dismissed", revisionId: number | null = null): void {
+    this.db
+      .prepare("UPDATE memory_candidates SET status = ?, accepted_revision_id = ?, resolved_at = datetime('now') WHERE id = ?")
+      .run(status, revisionId, id);
+  }
+
+  private rawSession(id: string): SessionRow | null {
+    const row = this.db.prepare(`SELECT ${SESSION_COLS} FROM sessions WHERE id = ?`).get(id) as SessionDbRow | undefined;
+    return row ? mapSessionRow(row) : null;
   }
 
   close(): void {

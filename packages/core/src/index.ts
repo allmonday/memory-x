@@ -4,6 +4,31 @@ export { serializeMarkdown, serializeSubtree, serializeOutline } from "./seriali
 export { tocDigest, dumpTree, type TocOptions, type DumpOptions } from "./digest.ts";
 export { deriveSummary, effectiveSummary, summaryHash, SUMMARY_MAX_CHARS, type SummaryOptions } from "./summary.ts";
 export { withDirLock } from "./lock.ts";
+export {
+  withDate,
+  candidateFingerprint,
+  extractModifiedFilesFromText,
+  buildSessionMaterial,
+  parseSummaryResponse,
+  SESSION_MATERIAL_BUDGET,
+  BRIEF_MAX_USER_TURNS,
+  BRIEF_MAX_EVENTS,
+  SUMMARY_MD_CAP,
+  TITLE_CAP,
+  CANDIDATE_MAX,
+  CANDIDATE_MIN_FACT,
+  type SessionOutcome,
+  type CandidateStatus,
+  type CandidateOp,
+  type SessionRow,
+  type CandidateRow,
+  type ParsedCandidate,
+  type ParsedSummary,
+  type SessionMaterial,
+  type SessionMaterialBrief,
+  type SessionMaterialFull,
+  type BuildSessionMaterialOptions,
+} from "./sessions.ts";
 export { diffTrees, diffToChangeRows, flattenTree, type TreeDiff, type LeafRef, type NodeRef } from "./tree-diff.ts";
 export { diffLines, diffStats, formatDiff, type DiffLine } from "./diff.ts";
 export { lintTree, suggestPath, type LintIssue, type LintOptions } from "./lint.ts";
