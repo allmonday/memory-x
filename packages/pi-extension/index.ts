@@ -372,14 +372,14 @@ export default function memoryExtension(pi: any): void {
   pi.registerTool({
     name: "memory_read",
     label: "读记忆",
-    description: "读取长期记忆树的指定子树（markdown 大纲）",
+    description: "读取长期记忆树的指定子树（markdown 大纲）；空路径读根目录",
     promptSnippet: "读取长期记忆树子树",
     promptGuidelines: [
       "Use memory_read when the conversation touches topics likely present in long-term memory; navigate by path guided by the TOC in the <memory> section.",
     ],
     parameters: {
       type: "object",
-      properties: { path: pathParam },
+      properties: { path: { ...pathParam, description: `${pathParam.description}；空字符串读取只读根目录` } },
       required: ["path"],
     },
     async execute(_toolCallId: string, params: { path: string }) {
@@ -388,6 +388,12 @@ export default function memoryExtension(pi: any): void {
       if (r === null) {
         const tops = m.root.children.map((c) => c.title).join("、") || "（空）";
         return text(`路径不存在：${params.path}\n当前顶层节点：${tops}`);
+      }
+      if (r.parent === null) {
+        const body = serializeSubtree({ ...r.node, title: r.node.title || "根目录", children: [] });
+        const toc = tocDigest(r.node, { maxDepth: 1, summaries: false });
+        const md = `> 根目录（只读）\n\n${body}\n### 顶层节点\n${toc}`;
+        return text(md.length <= READ_MAX_CHARS ? md : `${md.slice(0, READ_MAX_CHARS)}\n…（已截断，请用具体路径读取）`);
       }
       m.recordAccess(params.path); // 访问信号（P5）
       if (ANCHOR_MODE !== "off") {
@@ -721,6 +727,7 @@ export default function memoryExtension(pi: any): void {
       const m = await memory();
       const sec = m.readSection(params.path);
       if (!sec) return text(`路径不存在：${params.path}`);
+      if (sec.parent === null) return text("根目录只读，不能挂来源。");
       if (!sec.node.leaves.includes(params.leaf)) {
         return text(`该节点内不存在这条叶子，未链接：${params.leaf}`);
       }

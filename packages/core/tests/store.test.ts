@@ -27,6 +27,30 @@ test('store 往返：内存树 → SQLite → 内存树（含 content/重名消�
 });
 
 
+test("readSection：空路径读取最新根目录，不开放根写入", async () => {
+  const dir = await tmpDir();
+  const reader = await MemoryFile.open(dir);
+  const writer = await MemoryFile.open(dir);
+  await writer.upsertNode("工作/项目", "事实");
+
+  const root = reader.readSection("")!;
+  assert.equal(root.node, reader.root);
+  assert.equal(root.parent, null);
+  assert.equal(root.index, -1);
+  assert.deepEqual(root.node.children.map((n) => n.title), ["工作"]);
+  assert.equal(reader.readSection("工作/长路径不存在"), null);
+  assert.throws(() => reader.readSection("/"), /路径为空/);
+
+  const before = reader.listRevisions();
+  const snapshot = structuredClone(reader.root);
+  await assert.rejects(reader.writeNote("", "正文"), /路径为空/);
+  await assert.rejects(reader.writeSummary("", "摘要"), /路径为空/);
+  await assert.rejects(reader.upsertNode("", "新增叶子"), /路径为空/);
+  await assert.rejects(reader.updateNode("", "旧叶子", "新叶子"), /路径为空/);
+  assert.deepEqual(reader.root, snapshot);
+  assert.deepEqual(reader.listRevisions(), before);
+});
+
 test("物化 path：重名兄弟自动 [n]，前缀检索带完整链路", async () => {
   const dir = await tmpDir();
   const mf = await MemoryFile.open(dir);

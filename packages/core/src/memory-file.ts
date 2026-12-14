@@ -110,8 +110,10 @@ export class MemoryFile {
     return join(this.dir, ".memory", "memory.db");
   }
 
+  /** 空路径只在读接口表示根，不改变通用路径解析和写入规则。 */
   readSection(path: string): Resolved | null {
     this.reloadIfStale();
+    if (path === "") return { node: this.root, parent: null, index: -1 };
     return resolvePath(this.root, path, { fuzzy: true });
   }
 

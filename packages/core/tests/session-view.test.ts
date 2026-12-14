@@ -90,6 +90,19 @@ test("pi 扩展不注册已停用的 memory_diary", async () => {
   assert.equal(tools.has("memory_session"), true);
 });
 
+test("memory_read：空路径只展示根与顶层目录", async () => {
+  const { tools, epId } = await setup();
+  const root = await tools.get("memory_read")!.execute("root", { path: "" });
+  assert.match(root.content[0].text, /根目录（只读）/);
+  assert.match(root.content[0].text, /顶层节点[\s\S]*tangkikodo/);
+  assert.doesNotMatch(root.content[0].text, /旧的 Gemini 配置约定/);
+
+  const child = await tools.get("memory_read")!.execute("child", { path: "tangkikodo/开发环境" });
+  assert.match(child.content[0].text, /旧的 Gemini 配置约定/);
+  const evidence = await tools.get("memory_link_evidence")!.execute("root-link", { path: "", leaf: "事实", episode_ids: [epId] });
+  assert.match(evidence.content[0].text, /根目录只读/);
+});
+
 test("memory_session：不给 id 返回清单、给 id 返回复盘卡片", async () => {
   const { tools } = await setup();
   const tool = tools.get("memory_session")!;
