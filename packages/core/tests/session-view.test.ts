@@ -81,6 +81,15 @@ async function setup() {
   return { dir, seed, epId, fact, tools, commands, handlers, withDate };
 }
 
+test("pi 扩展不注册已停用的 memory_diary", async () => {
+  const ext = (await import("../../pi-extension/index.ts")).default;
+  const { pi, tools } = fakePi();
+  ext(pi);
+  assert.equal(tools.has("memory_diary"), false);
+  assert.equal(tools.has("memory_write_note"), true);
+  assert.equal(tools.has("memory_session"), true);
+});
+
 test("memory_session：不给 id 返回清单、给 id 返回复盘卡片", async () => {
   const { tools } = await setup();
   const tool = tools.get("memory_session")!;

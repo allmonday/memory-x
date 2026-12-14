@@ -20,7 +20,7 @@ git clone https://github.com/allmonday/memory-x.git
 pi -e /你的路径/memory-x/packages/pi-extension/index.ts
 ```
 
-装好后**无需任何配置**：扩展会给 pi 注册 13 个 `memory_*` 工具，并在每轮对话注入记忆目录与相关召回。记忆数据在 `~/memory-x/memory/`（`MEMORY_X_DIR` 可改），**永远在本机**——仓库只有代码，不含任何数据。
+装好后**无需任何配置**：扩展会给 pi 注册 `memory_*` 工具，并在每轮对话注入记忆目录与相关召回。记忆数据在 `~/memory-x/memory/`（`MEMORY_X_DIR` 可改），**永远在本机**——仓库只有代码，不含任何数据。
 
 使用就是正常对话，不用记命令：
 
@@ -28,7 +28,6 @@ pi -e /你的路径/memory-x/packages/pi-extension/index.ts
 你：「我用 Neovim，主力项目部署在懒猫微服上」     → 自动写入记忆树（带日期戳）
 （三天后的另一场会话）
 你：「我编辑器用什么来着？」                      → 目录+召回命中，直接答出
-你：「昨天/上周三我干了什么？」                    → memory_diary 日记（读穿缓存）
 你：「我之前说偏好 Postgres，现在换 SQLite 了」   → 原地替换旧叶子，不留并存
 ```
 
@@ -42,7 +41,7 @@ pi -e /你的路径/memory-x/packages/pi-extension/index.ts
 flowchart TB
     subgraph EXT["pi 扩展 · @memory-x/pi-extension"]
         direction LR
-        TOOLS["工具面<br/>read · history · changes · search · upsert · update · write_note<br/>move · delete · summary · propose · stats<br/>evidence · link_evidence · diary"]
+        TOOLS["工具面<br/>read · history · changes · search · upsert · update · write_note<br/>move · delete · summary · propose · stats<br/>evidence · link_evidence · session"]
         INJ["注入（双 section · 差分对齐）<br/>memory 目录 + 规则（稳定，变更才补发）<br/>memory_recall 本轮相关记忆（话题切换才换）"]
     end
 
@@ -75,7 +74,7 @@ flowchart TB
 - **读路径**：`search` → 派生索引（FTS5 ∪ LIKE，bm25 + 信号加成）→ 回读树拿到完整链路与片段 → 注入 `memory_recall`。
 - **写路径**：`upsert` / `update` / `write_note` / `move` / `delete`，以及整理 `tidy`（一批结构化 ops 一次落盘）→ core 树语义与逐操作校验 → 原子落盘（WAL + 文件锁），同时把每个被触碰节点的**变更前状态**按稳定 `uid` 追加到 `changes`（undo log）→ 派生索引增量更新。写入时机械保障：叶子末尾自动附「← 日期」戳（已含则幂等跳过；`MEMORY_X_DATE` 可显式指定），写入规范要求与对话相同语言、保留人名/日期/数字。
 - **原始证据（episodes）**：每轮用户发言、助手回复、工具结果按 session 机械采集（session_id + 真实日历时间戳，超长截断），**默认永久保留**（`MEMORY_X_EPISODE_MAX` 可恢复滚动窗口）；`memory_evidence` / `memory_link_evidence` 把叶子事实挂回原始对话片段，结论可追溯。
-- **日记（diary）**：`memory_diary` 读穿缓存——按日聚合当天 sessions / 动过的节点 / 素材水位；未缓存则返回原始素材由模型总结落盘 `日记/YYYY-MM-DD`（末行附水位戳），已缓存直接命中并做水位失效检测（之后又有新事件则标注可重建）。历史日期（库启用前）兑底查叶子「← 日期」标记的弱视图。
+- **活动日记（已停用）**：pi 扩展不再注册 `memory_diary`，也不再通过日记流程生成或更新树内日记。保留原始事件、按日聚合能力和已有日记节点，不做迁移或删除。
 - **整理（tidy）**：模型读记忆树（Markdown 只作只读 review 视图）→ 调 `memory_propose(ops)` 提交**结构化操作列表**（`add_leaf`/`update_leaf`/`remove_leaf`/`rename`/`move`/`add_node`/`delete`/`set_note`/`set_summary`）→ **直接落盘为一个版本**（对克隆树先干跑校验，失败整批回滚；成功则按序原子应用）。不重写整棵树，未提及的节点保持不变。本轮 tidy 的变更可在 `/memory changes`（按版本分组）看到，`/memory rollback <id>` 回滚。
 - **可回滚**：任意版本由「当前态 + 逆推 `revision_id > target` 的 undo 行」物化；`/memory rollback <id>` 只是再落一版，不改写历史，因此可前滚。`/memory changes` 的逐条变更由 undo 行 + 物化态**派生**，不另占存储。
 - **节点历史（memory_history）**：按 path 查某节点全部历史值（新→旧），从 undo log 同一机制派生；每个值只出现在写入它的那个版本，无 from/to 冗余。模型不需要知道 revision id；已删除节点按历史路径兑底可查。
@@ -100,8 +99,6 @@ flowchart TB
 ```
 
 **整理（做梦）的安全设计**：方案只进草稿不落盘；整理模式下所有写工具被 `tool_call` 拦截器封禁；落盘前人审 diff（+N/-N 行）；apply 后仍可 rollback。支持**局部整理**——指定节点（或弹树选择）只重写该子树，且原样保留其 `content`（完整信息），不动树中其它部分。
-
-**日记**：对话里直接问「昨天/某天干了什么」，模型走 `memory_diary`——首次查询按日聚合当天 sessions 与动过的节点（素材来自 episodes + 版本审计，纯机械派生），总结落盘为缓存；再次查询直接命中。可与结构化节点交叉验证：日记条目引用节点路径，节点变更史反查日期。
 
 文法（严格模式，非法行直接报错）：
 
@@ -177,7 +174,7 @@ npm run crash-verify   # 写入中 SIGKILL，验证 db 完好（WAL）
 - [x] M3 检索（FTS+LIKE 双通道、停用词、访问/新鲜度信号、自动召回闸门、评估设施）
 - [x] 整理（做梦）：手动触发，草稿-人审-落盘三段式
 - [x] P4 原始证据采集（episodes 永久保留 + evidence 溯源链接）
-- [x] 日记（dayDigest 按日派生 + memory_diary 读穿缓存 + 弱视图兑底）
+- [ ] 独立活动查询应用（可复用 `dayDigest`，活动日记不写入记忆树）
 - [x] pi-live 评测体系（pi SDK 真实会话 × 生产 extension；HaluMem + LoCoMo 双基准，判分分流 + 重判工作流）
 - [ ] M2 软更新替换（偏好/关系类演变的隐式 supersede；评测已知主要缺口，precision 0.856）
 - [ ] M5 语义向量层（bge-small-zh + RRF 融合；检索层实测非瓶颈，低优先）
