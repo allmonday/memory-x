@@ -168,14 +168,20 @@ export async function startUiServer(mfFactory: () => Promise<MemoryFile>, opts: 
       if (sessionMatch) {
         const detail = mf.getSessionDetail(decodeURIComponent(sessionMatch[1]!));
         if (!detail) return json(res, 404, { error: "会话不存在" });
-        return json(res, 200, detail);
+        const sources = mf.candidateUserSources(detail.candidates.filter((c) => c.op === "update"));
+        return json(res, 200, {
+          ...detail,
+          candidates: detail.candidates.map((c) => ({ ...c, userSource: sources.get(c.id)?.text.slice(0, 1000) ?? null })),
+        });
       }
 
       // ---------- 待审 Inbox ----------
       if (url.pathname === "/api/inbox") {
         const status = (url.searchParams.get("status") ?? "pending") as any;
+        const candidates = mf.listCandidates({ status, limit: Number(url.searchParams.get("limit") ?? 100) });
+        const sources = mf.candidateUserSources(candidates.filter((c) => c.op === "update"));
         return json(res, 200, {
-          candidates: mf.listCandidates({ status, limit: Number(url.searchParams.get("limit") ?? 100) }),
+          candidates: candidates.map((c) => ({ ...c, userSource: sources.get(c.id)?.text.slice(0, 1000) ?? null })),
           pendingTotal: mf.pendingCandidateCount(),
         });
       }

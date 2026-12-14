@@ -79,6 +79,12 @@ export interface SessionMaterialBrief {
   maxEpisodeId: number;
 }
 
+export interface SessionUpdateContext {
+  episodeId: number;
+  userText: string;
+  leaves: Array<{ path: string; leaf: string }>;
+}
+
 /** 素材组装：完整素材（送模型） */
 export interface SessionMaterialFull {
   brief: false;
@@ -88,6 +94,8 @@ export interface SessionMaterialFull {
   maxEpisodeId: number;
   /** 本会话真实存在的 episode id 集合（校验模型给的 episode_id 是否造假） */
   validEpisodeIds: Set<number>;
+  /** 仅包含已给模型看的旧叶子与对应用户发言。 */
+  updateContext: SessionUpdateContext[];
 }
 
 export type SessionMaterial = SessionMaterialBrief | SessionMaterialFull;
@@ -212,6 +220,8 @@ export interface BuildSessionMaterialOptions {
   toc?: string;
   /** 本会话已入树的结论文本（严禁重复提名） */
   existingSessionLeaves?: string[];
+  /** 定向检索到的现行旧值，用于建议替换，不是已入树的会话结论。 */
+  updateContext?: SessionUpdateContext[];
   /** 硬预算（默认 SESSION_MATERIAL_BUDGET） */
   budgetChars?: number;
 }
@@ -254,7 +264,8 @@ export function buildSessionMaterial(opts: BuildSessionMaterialOptions): Session
 
   const firstUser = episodes.find((e) => e.kind === "user")?.text ?? "";
 
-  if (userTurns < BRIEF_MAX_USER_TURNS && episodes.length < BRIEF_MAX_EVENTS) {
+  // 有真实旧值上下文时，显式改口的一轮会话也要能进入 Inbox。普通微型会话仍短路。
+  if (userTurns < BRIEF_MAX_USER_TURNS && episodes.length < BRIEF_MAX_EVENTS && !opts.updateContext?.length) {
     return {
       brief: true,
       title: oneLine(firstUser, 24) || "简短会话",
@@ -271,6 +282,16 @@ export function buildSessionMaterial(opts: BuildSessionMaterialOptions): Session
   const tailEpisodes = useCompaction ? episodes.filter((e) => e.id > cw) : episodes;
 
   const header: string[] = [`【会话 ${opts.sessionId}】共 ${episodes.length} 条事件 / ${userTurns} 轮用户输入`];
+  const updateContext: SessionUpdateContext[] = [];
+  // 只纳入完整的旧值记录，避免把截断的旧句当成可用于替换的原文。
+  let updateSection = "";
+  for (const entry of (opts.updateContext ?? []).slice(0, 4)) {
+    const line = JSON.stringify(entry);
+    if (updateSection.length + line.length + 1 > Math.min(3000, Math.floor(budget / 4))) continue;
+    updateContext.push(entry);
+    updateSection += `\n${line}`;
+  }
+  if (updateSection) header.push(`【可能被取代的当前旧叶子与用户来源】${updateSection}`);
   if (useCompaction) header.push(`【前序压缩摘要】\n${cs.slice(0, COMPACTION_CAP)}`);
 
   const toolCount = new Map<string, number>();
@@ -345,7 +366,15 @@ export function buildSessionMaterial(opts: BuildSessionMaterialOptions): Session
   }
   if (out.length > budget) out = out.slice(0, budget);
 
-  return { brief: false, promptText: out, modifiedFiles, userTurns, maxEpisodeId, validEpisodeIds };
+  return {
+    brief: false,
+    promptText: out,
+    modifiedFiles,
+    userTurns,
+    maxEpisodeId,
+    validEpisodeIds,
+    updateContext: updateSection && out.includes(updateSection) ? updateContext : [],
+  };
 }
 
 const OUTCOME_SET = new Set<SessionOutcome>(["resolved", "in_progress", "exploratory"]);
@@ -354,7 +383,11 @@ const OUTCOME_SET = new Set<SessionOutcome>(["resolved", "in_progress", "explora
  * 容错解析模型返回的 JSON 摘要并硬校验。
  * 任何结构性错误返回 `null`（调用方保留 dirty 下次重试），单字段异常则就地归一化。
  */
-export function parseSummaryResponse(rawText: string, validEpisodeIds: Set<number>): ParsedSummary | null {
+export function parseSummaryResponse(
+  rawText: string,
+  validEpisodeIds: Set<number>,
+  updateContext: readonly SessionUpdateContext[] = [],
+): ParsedSummary | null {
   const start = rawText.indexOf("{");
   const end = rawText.lastIndexOf("}");
   if (start < 0 || end <= start) return null;
@@ -401,19 +434,21 @@ export function parseSummaryResponse(rawText: string, validEpisodeIds: Set<numbe
     const cand = c as Record<string, unknown>;
     const fact = typeof cand["fact"] === "string" ? cand["fact"].trim() : "";
     if (fact.length < CANDIDATE_MIN_FACT) continue;
-    const path = typeof cand["path"] === "string" ? cand["path"].trim().replace(/^\/+|\/+$/g, "") : "";
+    const rawPath = typeof cand["path"] === "string" ? cand["path"].trim() : "";
+    const path = rawPath.replace(/^\/+|\/+$/g, "");
     if (path === "") continue;
     const rawMatch = typeof cand["match_leaf"] === "string" ? cand["match_leaf"].trim() : "";
-    let op: CandidateOp = cand["op"] === "update" ? "update" : "add";
-    let matchLeaf: string | null = rawMatch === "" ? null : rawMatch;
-    if (op === "update" && matchLeaf == null) {
-      op = "add";
-      matchLeaf = null;
-    }
-    if (op === "add") matchLeaf = null;
+    const op = cand["op"];
+    if (op !== "update" && op !== "add") continue;
     const rawEp = cand["episode_id"];
     const epNum = typeof rawEp === "number" ? rawEp : typeof rawEp === "string" ? Number(rawEp) : NaN;
     const episodeId = Number.isInteger(epNum) && validEpisodeIds.has(epNum) ? epNum : null;
+    if (op === "update" && (
+      !rawMatch || rawPath !== path || episodeId === null || stripDateMark(rawMatch) === stripDateMark(fact) ||
+      !updateContext.some((c) => c.episodeId === episodeId && c.leaves.some((l) =>
+        l.path === path && stripDateMark(l.leaf) === stripDateMark(rawMatch)))
+    )) continue; // 无效更新只丢候选，绝不降为 add。
+    const matchLeaf = op === "update" ? rawMatch : null;
     const reason = typeof cand["reason"] === "string" && cand["reason"].trim() !== "" ? cand["reason"].trim() : null;
     candidates.push({ op, path, matchLeaf, fact, fingerprint: candidateFingerprint(fact), episodeId, reason });
   }

@@ -377,6 +377,7 @@ async function main(): Promise<void> {
         console.warn(`  ✗ ${p.row.id.slice(0, 8)} LLM ${res.error.slice(0, 150)}`);
         return;
       }
+      // 历史回填不拿旧会话与今天的记忆树判替换；未提供旧值上下文时，解析器拒绝 update。
       let parsed = parseSummaryResponse(res.raw, material.validEpisodeIds);
       if (!parsed) {
         // 思考型模型可能把 token 预算烧在推理上导致 JSON 截断：放大预算重试一次

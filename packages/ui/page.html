@@ -148,7 +148,8 @@
   .cand-status { margin-left: auto; font-size: 11px; color: var(--dim); }
   .cand-status.pending { color: var(--warn); }
   .cand-status.accepted { color: var(--add); }
-  .cand-fact { margin: 6px 0 4px; }
+  .cand-fact { margin: 6px 0 4px; white-space: pre-wrap; }
+  .cand-source { color: var(--dim); margin: 4px 0; white-space: pre-wrap; }
   .cand-reason, .cand-meta { font-size: 11px; color: var(--dim); }
   .cand-edit { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
   .cand-edit[hidden] { display: none; }
@@ -837,9 +838,11 @@ function renderCandidateList(el, list, withSession) {
     <div class="cand" data-id="${c.id}">
       <div class="cand-head"><code>${esc(c.path)}</code>
         <span class="cand-status ${esc(c.status)}">${c.status === "pending" ? "待审" : c.status === "accepted" ? "✓ 已入树" : "× 已忽略"}</span></div>
-      <div class="cand-fact">${esc(c.fact)}</div>
+      ${c.op === "update" ? `<div class="cand-fact"><b>旧：</b>${esc(c.matchLeaf ?? "（缺旧原文）")}</div>` : ""}
+      <div class="cand-fact">${c.op === "update" ? "<b>新：</b>" : ""}${esc(c.fact)}</div>
       ${c.reason ? `<div class="cand-reason">理由：${esc(c.reason)}</div>` : ""}
-      <div class="cand-meta">${c.op === "update" ? `update${c.matchLeaf ? ` ← ${esc(String(c.matchLeaf).slice(0, 60))}` : ""}` : "add"}${c.episodeId != null ? ` · ep#${c.episodeId}` : ""}${withSession ? "" : (c.sessionTitle ? ` · ${esc(c.sessionTitle)}` : ` · 会话 ${esc(c.sessionId.slice(0, 8))}`)}</div>
+      ${c.op === "update" ? `<div class="cand-source">用户来源：${c.userSource ? esc(c.userSource) : "（无可验证来源，不能替换）"}</div>` : ""}
+      <div class="cand-meta">${c.op === "update" ? "替换" : "新增"}${c.episodeId != null ? ` · ep#${c.episodeId}` : ""}${withSession ? "" : (c.sessionTitle ? ` · ${esc(c.sessionTitle)}` : ` · 会话 ${esc(c.sessionId.slice(0, 8))}`)}</div>
       <div class="cand-edit" hidden>
         <div class="cand-edit-row">
           <select class="cand-op" title="入树方式">

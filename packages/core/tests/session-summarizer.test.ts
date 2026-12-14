@@ -3,9 +3,11 @@ import { test } from "node:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { MemoryFile } from "../src/memory-file.ts";
 import { candidateFingerprint } from "../src/sessions.ts";
 import {
+  collectSessionUpdateContext,
   installSummarizerHooks,
   pickSummaryModel,
   recordSessionSkeleton,
@@ -42,7 +44,7 @@ function fire(handlers: Map<string, any[]>, name: string, event: any, ctx: any):
 
 /** 模型替身：按脚本返回 JSON，并记录收到的 prompt 长度 */
 function fakeCtx(payload: unknown, opts: { modelId?: string } = {}): any {
-  const calls: Array<{ systemPrompt: string; chars: number }> = [];
+  const calls: Array<{ systemPrompt: string; chars: number; prompt: string }> = [];
   const model = { id: opts.modelId ?? "deepseek-v4-1-flash", provider: "deepseek" };
   return {
     calls,
@@ -55,7 +57,8 @@ function fakeCtx(payload: unknown, opts: { modelId?: string } = {}): any {
     modelRegistry: {
       getAvailable: () => [model],
       complete: async (_m: any, context: any) => {
-        calls.push({ systemPrompt: context.systemPrompt, chars: context.messages[0].content.length });
+        const prompt = context.messages[0].content as string;
+        calls.push({ systemPrompt: context.systemPrompt, chars: prompt.length, prompt });
         return { content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }] };
       },
     },
@@ -164,6 +167,68 @@ test("summarizeOneSession：正常会话走模型 → 落摘要 + 候选（pendi
   assert.equal(d.candidates[0]!.fingerprint, candidateFingerprint(payload.candidates[0]!.fact));
   // 候选只是候选：树完全没动
   assert.equal(mf.listRevisions(1000).length, revsBefore);
+});
+
+test("M2：Pi 摘要从早于本会话的叶子提出替换，确认后留历史和用户证据", async () => {
+  const mf = await MemoryFile.open(await tmpDir());
+  const path = "个人/开发偏好";
+  const old = "我默认用 Postgres ← 2026-11-20";
+  const fact = "我默认用 SQLite";
+  const text = "我把默认数据库改成 SQLite。";
+  await mf.upsertNode(path, old);
+  const db = new DatabaseSync(mf.dbPath);
+  try { db.exec("UPDATE revisions SET created_at='2026-11-20 00:00:00'"); } finally { db.close(); }
+  mf.upsertSessionSkeleton({ id: SID, addEvents: 1, addUserTurns: 1 });
+  const epId = mf.captureEpisodes(SID, [{ role: "user", kind: "user", text }])[0]!;
+  assert.deepEqual(sessionLeavesFor(mf, mf.getSessionDetail(SID)!.session), []);
+  const ctx = fakeCtx({ title: "更新默认数据库", candidates: [
+    { op: "update", path, match_leaf: old, fact, episode_id: epId, reason: "全局默认数据库已替换" },
+  ] });
+  const revBefore = mf.listRevisions()[0]!.id;
+  const res = await summarizeOneSession(mf, SID, ctx);
+  assert.equal(res.newCandidates, 1, res.error);
+  assert.equal(ctx.calls.length, 1);
+  assert.match(ctx.calls[0].prompt, /可能被取代的当前旧叶子与用户来源/);
+  assert.ok(ctx.calls[0].prompt.includes(old) && ctx.calls[0].prompt.includes(path));
+  assert.ok(ctx.calls[0].chars <= 24_000);
+  assert.equal(mf.listRevisions()[0]!.id, revBefore);
+  assert.deepEqual(mf.readSection(path)!.node.leaves, [old]);
+  const [cand] = mf.listCandidates({ status: "pending" });
+  assert.equal(mf.candidateUserSources([cand!]).get(cand!.id)?.text, text);
+  assert.equal((await mf.acceptCandidate(cand!.id)).ok, true);
+  const [current, ...rest] = mf.readSection(path)!.node.leaves;
+  assert.match(current!, /^我默认用 SQLite/);
+  assert.deepEqual(rest, []);
+  assert.ok(mf.nodeHistory(path).rows.some((r) => r.value === old));
+  assert.deepEqual(mf.evidenceFor(path, current).map((e) => e.episodeId), [epId]);
+  assert.deepEqual(mf.search("Postgres"), []);
+  assert.ok(mf.search("SQLite").some((h) => h.path === path));
+});
+
+test("M2：补充、项目范围、证据不足或助手发言不触发替换", async () => {
+  const mf = await MemoryFile.open(await tmpDir());
+  const path = "个人/开发偏好";
+  const old = "我默认用 Postgres";
+  await mf.upsertNode(path, old);
+  mf.upsertSessionSkeleton({ id: SID, addEvents: 4, addUserTurns: 3 });
+  const [project, local, opinion, assistant] = mf.captureEpisodes(SID, [
+    { role: "user", kind: "user", text: "这个项目用 SQLite。" },
+    { role: "user", kind: "user", text: "我还会用 SQLite 做本地测试。" },
+    { role: "user", kind: "user", text: "SQLite 也不错。" },
+    { role: "assistant", kind: "assistant", text: "我把默认数据库改成 SQLite。" },
+  ]);
+  const episodes = mf.episodesForSession(SID);
+  assert.deepEqual(collectSessionUpdateContext(mf, episodes, 0), []);
+  const template = { op: "update", path, match_leaf: old, fact: "我默认用 SQLite" };
+  const ctx = fakeCtx({ title: "SQLite 用途", candidates: [
+    ...[project, local, opinion, assistant].map((episode_id) => ({ ...template, episode_id })),
+    { op: "add", path: "项目/数据库", fact: "项目数据库使用 SQLite。", episode_id: project },
+  ] });
+  const res = await summarizeOneSession(mf, SID, ctx);
+  assert.equal(res.newCandidates, 1, res.error);
+  assert.equal(mf.getSessionDetail(SID)!.session.title, "SQLite 用途");
+  assert.deepEqual(mf.listCandidates({ status: "pending" }).map((c) => [c.op, c.path]), [["add", "项目/数据库"]]);
+  assert.deepEqual(mf.readSection(path)!.node.leaves, [old]);
 });
 
 test("summarizeOneSession：模型输出不可解析 → 释放租约、保留 dirty 等下次重试", async () => {

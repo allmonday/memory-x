@@ -1190,24 +1190,28 @@ export default function memoryExtension(pi: any): void {
           );
           return;
         }
+        const sources = m.candidateUserSources(pending.filter((c) => c.op === "update"));
         for (const c of pending) {
+          const userSource = sources.get(c.id)?.text.slice(0, 1000);
           const head = [
             `#${c.id} → ${c.path}`,
-            c.fact,
+            c.op === "update" ? `旧：${c.matchLeaf ?? "（缺旧原文）"}\n新：${c.fact}` : c.fact,
             c.reason ? `理由：${c.reason}` : null,
             c.episodeId != null ? `来源：ep#${c.episodeId}` : null,
+            c.op === "update" ? `用户原话：${userSource ?? "（无可验证来源，不能替换）"}` : null,
             `会话：${shortId(c.sessionId)}`,
           ]
             .filter(Boolean)
             .join("\n");
-          const pick = await ctx.ui.select(head, ["✓ 确认入树", "× 忽略", "退出审阅"]);
+          const addInstead = "＋ 改为新增并确认";
+          const pick = await ctx.ui.select(head, ["✓ 确认入树", ...(c.op === "update" ? [addInstead] : []), "× 忽略", "退出审阅"]);
           if (!pick || pick === "退出审阅") return;
           if (pick === "× 忽略") {
             const r = m.dismissCandidate(c.id);
             ctx.ui.notify(r.ok ? `已忽略 #${c.id}` : `忽略失败：${r.error}`, r.ok ? "info" : "error");
             continue;
           }
-          const res = await m.acceptCandidate(c.id);
+          const res = await m.acceptCandidate(c.id, pick === addInstead ? { op: "add" } : {});
           if (!res.ok) {
             ctx.ui.notify(`入树失败：${res.error}`, "error");
             continue;

@@ -138,7 +138,7 @@ export class MemoryFile {
    * scope 可选：限定在某个节点及其子树内检索。先模糊解析该路径，
    * 取规范物化路径（含 [n] 消歧）后交给 store；指向根＝全树；解析不到时返回空。
    */
-  search(query: string, topK?: number, scope?: string) {
+  search(query: string, topK?: number, scope?: string, opts: { recordAccess?: boolean } = {}) {
     this.reloadIfStale();
     let canonical: string | undefined;
     if (scope && scope.trim() !== "") {
@@ -159,7 +159,7 @@ export class MemoryFile {
         const r = resolvePath(this.root, h.path);
         h.summary = r ? effectiveSummary(r.node) : "";
       }
-      this.store.recordAccess(hits.map((h) => h.path));
+      if (opts.recordAccess !== false) this.store.recordAccess(hits.map((h) => h.path));
     }
     return hits;
   }
@@ -227,13 +227,13 @@ export class MemoryFile {
    * match 不带日期尾巴也能命中；归一化后须**唯一**命中，否则不做任何改动（ok=false）——防误替换。
    * 旧值被替换后即从检索中消失；变更落 revisions 可回滚。
    */
-  async updateNode(path: string, match: string, leaf: string, actor = "pi"): Promise<OpResult> {
+  async updateNode(path: string, match: string, leaf: string, actor = "pi", opts: { exactPath?: boolean } = {}): Promise<OpResult> {
     return this.mutate(
       "update",
       path,
       (root) => {
-        const r = resolvePath(root, path, { fuzzy: true });
-        if (!r) return { ok: false, changed: false, path };
+        const r = resolvePath(root, path, { fuzzy: !opts.exactPath });
+        if (!r || (opts.exactPath && canonicalPathOf(root, r.node) !== path)) return { ok: false, changed: false, path };
         const m = stripDateMark(match);
         const hits = r.node.leaves.filter((l) => stripDateMark(l) === m).length;
         if (hits !== 1) return { ok: false, changed: false, path };
@@ -445,6 +445,18 @@ export class MemoryFile {
     return this.store.getCandidate(id);
   }
 
+  /** 按候选查询用户原文；来源必须属于该候选的会话。 */
+  candidateUserSources(candidates: readonly CandidateRow[]): Map<number, Episode> {
+    const ids = [...new Set(candidates.flatMap((c) => c.episodeId == null ? [] : [c.episodeId]))];
+    const byId = new Map(this.getEpisodes(ids).map((e) => [e.id, e]));
+    const sources = new Map<number, Episode>();
+    for (const c of candidates) {
+      const source = c.episodeId == null ? undefined : byId.get(c.episodeId);
+      if (source?.kind === "user" && source.sessionId === c.sessionId && source.text.trim() !== "") sources.set(c.id, source);
+    }
+    return sources;
+  }
+
   /** 忽略一条候选（不碰树） */
   dismissCandidate(id: number): { ok: boolean; error?: string } {
     const cand = this.store.getCandidate(id);
@@ -471,7 +483,8 @@ export class MemoryFile {
     const fact = (overrides.fact ?? cand.fact).trim();
     if (fact === "") return { ok: false, error: "事实为空" };
     const stamped = withDate(fact);
-    const targetPath = (overrides.path ?? cand.path).trim().replace(/^\/+|\/+$/g, "");
+    const rawPath = (overrides.path ?? cand.path).trim();
+    const targetPath = rawPath.replace(/^\/+|\/+$/g, "");
     if (targetPath === "") return { ok: false, error: "目标路径为空" };
     const op: CandidateOp = overrides.op ?? cand.op;
     const matchLeaf = overrides.matchLeaf !== undefined ? overrides.matchLeaf : cand.matchLeaf;
@@ -481,14 +494,20 @@ export class MemoryFile {
       if (matchLeaf == null || matchLeaf.trim() === "") {
         return { ok: false, error: "update 需要 match_leaf（旧原文）" };
       }
-      res = await this.updateNode(targetPath, matchLeaf, stamped, "inbox");
-      if (!res.ok) return { ok: false, error: `未在「${targetPath}」内唯一命中旧原文，可改为新增或修正 match` };
+      if (rawPath !== targetPath || targetPath.split("/").some((part) => !part || part.trim() !== part)) {
+        return { ok: false, error: "替换需要规范节点路径" };
+      }
+      if (!this.candidateUserSources([cand]).has(id)) {
+        return { ok: false, error: "候选没有可验证的本会话用户来源，不能替换" };
+      }
+      res = await this.updateNode(targetPath, matchLeaf, stamped, "inbox", { exactPath: true });
+      if (!res.ok) return { ok: false, error: `候选已过期或冲突：未在精确路径「${targetPath}」唯一命中旧原文，未写入` };
     } else {
       res = await this.upsertNode(targetPath, stamped, "inbox");
     }
 
     // 溯源：用同一个 stamped 算 hash，与落库叶子一致
-    const canonical = this.canonicalPath(res.path);
+    const canonical = op === "update" ? res.path : this.canonicalPath(res.path);
     if (cand.episodeId != null) this.linkEvidence(canonical, stamped, [cand.episodeId]);
 
     const revNum = res.revision != null ? Number(res.revision) : null;

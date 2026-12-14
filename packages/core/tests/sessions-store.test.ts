@@ -90,6 +90,7 @@ test("Inbox 入树闭环：acceptCandidate 产生 actor='inbox' 版本且 eviden
 test("Inbox：update 型候选原地替换旧叶子；match 未唯一命中则不改树", async () => {
   const mf = await MemoryFile.open(await tmpDir());
   await mf.upsertNode("状态", "Plan #119 待动工");
+  const epId = mf.captureEpisodes(SID, [{ role: "user", kind: "user", text: "方案 M 已定稿" }])[0]!;
   mf.upsertSessionSkeleton({ id: SID, addEvents: 2, addUserTurns: 1 });
   const fact = "Plan #120 方案 M 已定稿";
   mf.completeSessionSummary({
@@ -99,7 +100,7 @@ test("Inbox：update 型候选原地替换旧叶子；match 未唯一命中则�
     summaryMd: "md",
     watermark: 5,
     candidates: [
-      { path: "状态", op: "update", matchLeaf: "不存在的旧叶子", fact, fingerprint: candidateFingerprint(fact), episodeId: null, reason: null },
+      { path: "状态", op: "update", matchLeaf: "不存在的旧叶子", fact, fingerprint: candidateFingerprint(fact), episodeId: epId, reason: null },
     ],
   });
   const bad = mf.listCandidates({ status: "pending" })[0]!;
@@ -114,6 +115,40 @@ test("Inbox：update 型候选原地替换旧叶子；match 未唯一命中则�
   const leaves = mf.readSection("状态")!.node.leaves;
   assert.ok(leaves.includes(withDate(fact)));
   assert.ok(!leaves.includes("Plan #119 待动工"));
+});
+
+test("Inbox：候选在移动、改值、重复旧句或来源无效时不写树", async (t) => {
+  const path = "个人/开发偏好";
+  const old = "我默认用 Postgres";
+  const fact = "我默认用 SQLite";
+  const cases = ["移动", "改值", "重复", "跨会话来源", "助手来源", "空来源"] as const;
+  for (const kind of cases) await t.test(kind, async () => {
+    const mf = await MemoryFile.open(await tmpDir());
+    const original = `${old} ← 2026-11-20`;
+    await mf.upsertNode(path, original);
+    mf.upsertSessionSkeleton({ id: SID });
+    const role = kind === "助手来源" ? "assistant" : "user";
+    const epId = mf.captureEpisodes(kind === "跨会话来源" ? "other" : SID, [{ role, kind: role, text: "我把默认数据库改成 SQLite" }])[0]!;
+    mf.completeSessionSummary({ sessionId: SID, title: "t", outcome: "resolved", summaryMd: "md", watermark: epId,
+      candidates: [{ path, op: "update", matchLeaf: old, fact, fingerprint: candidateFingerprint(fact), episodeId: kind === "空来源" ? null : epId, reason: null }],
+    });
+    const cand = mf.listCandidates({ status: "pending" })[0]!;
+    const writer = await MemoryFile.open(mf.dir);
+    if (kind === "移动") {
+      await writer.applyOps([{ op: "rename", path, title: "开发偏见" }]);
+      assert.equal(writer.readSection(path)?.node.title, "开发偏见", "普通模糊定位能命中，但 Inbox 不得写它");
+    }
+    if (kind === "改值") await writer.updateNode(path, old, "我默认用 MySQL");
+    if (kind === "重复") await writer.upsertNode(path, `${old} ← 2026-11-22`);
+    const revisions = writer.listRevisions();
+    const oldTree = (await MemoryFile.open(mf.dir)).root;
+    const res = await mf.acceptCandidate(cand.id);
+    assert.equal(res.ok, false);
+    assert.match(res.error!, /已过期或冲突|用户来源/);
+    assert.deepEqual((await MemoryFile.open(mf.dir)).root, oldTree);
+    assert.deepEqual(mf.listRevisions(), revisions);
+    assert.equal(mf.getCandidate(cand.id)?.status, "pending");
+  });
 });
 
 test("Inbox：dismissCandidate 只改状态不碰树；同 fingerprint 不诈尸", async () => {

@@ -173,6 +173,36 @@ test("UI server：/api/inbox 读 + POST accept 入树（actor=inbox）", async (
   server.closeAllConnections();
 });
 
+test("UI Inbox：update 显示完整旧句、用户来源并走精确替换", async () => {
+  const { server, url, mf, epId } = await seededSessionServer();
+  try {
+    const path = "tangkikodo/开发环境";
+    const old = "旧的 Gemini 配置约定";
+    const fact = "Gemini 改用不含 strict 的配置";
+    const sid = "01a2596d-a9e2-77de-a8b2-6262f2b8e2b8";
+    mf.completeSessionSummary({ sessionId: sid, title: "更新 Gemini", outcome: "resolved", summaryMd: "md", watermark: epId,
+      candidates: [{ path, op: "update", matchLeaf: old, fact, fingerprint: candidateFingerprint(fact), episodeId: epId, reason: "同一全局配置" }],
+    });
+    const inbox = await (await fetch(`${url}/api/inbox`)).json();
+    const cand = inbox.candidates.find((c: any) => c.op === "update");
+    assert.equal(cand.matchLeaf, old);
+    assert.equal(cand.fact, fact);
+    assert.equal(cand.userSource, "为什么 400？");
+    const detail = await (await fetch(`${url}/api/sessions/01a2596d`)).json();
+    assert.equal(detail.candidates.find((c: any) => c.id === cand.id).userSource, cand.userSource);
+    const html = await (await fetch(url)).text();
+    assert.match(html, /esc\(c\.matchLeaf/);
+    assert.match(html, /esc\(c\.userSource\)/);
+    const res = await fetch(`${url}/api/inbox/${cand.id}/accept`, { method: "POST" });
+    assert.equal(res.status, 200);
+    assert.match(mf.readSection(path)!.node.leaves[0]!, /^Gemini 改用不含 strict 的配置/);
+    assert.ok(!mf.readSection(path)!.node.leaves.includes(old));
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+});
+
 test("UI server：POST dismiss 只改状态；非 POST 405；跨站 Origin 403", async () => {
   const { server, url, dir } = await seededSessionServer();
   const inbox = await (await fetch(`${url}/api/inbox`)).json();

@@ -27,6 +27,7 @@ export {
   type SessionMaterial,
   type SessionMaterialBrief,
   type SessionMaterialFull,
+  type SessionUpdateContext,
   type BuildSessionMaterialOptions,
 } from "./sessions.ts";
 export { diffTrees, diffToChangeRows, flattenTree, type TreeDiff, type LeafRef, type NodeRef } from "./tree-diff.ts";

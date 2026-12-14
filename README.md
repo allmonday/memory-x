@@ -74,6 +74,7 @@ flowchart TB
 - **读路径**：`search` → 派生索引（FTS5 ∪ LIKE，bm25 + 信号加成）→ 回读树拿到完整链路与片段 → 注入 `memory_recall`。
 - **写路径**：`upsert` / `update` / `write_note` / `move` / `delete`，以及整理 `tidy`（一批结构化 ops 一次落盘）→ core 树语义与逐操作校验 → 原子落盘（WAL + 文件锁），同时把每个被触碰节点的**变更前状态**按稳定 `uid` 追加到 `changes`（undo log）→ 派生索引增量更新。写入时机械保障：叶子末尾自动附「← 日期」戳（已含则幂等跳过；`MEMORY_X_DATE` 可显式指定），写入规范要求与对话相同语言、保留人名/日期/数字。
 - **原始证据（episodes）**：每轮用户发言、助手回复、工具结果按 session 机械采集（session_id + 真实日历时间戳，超长截断），**默认永久保留**（`MEMORY_X_EPISODE_MAX` 可恢复滚动窗口）；`memory_evidence` / `memory_link_evidence` 把叶子事实挂回原始对话片段，结论可追溯。
+- **候选替换（Inbox）**：Pi 在生成会话摘要时，为可能的改口查少量当前旧叶子。只有同一对象、属性、范围且明确发生替代时才提议更新；待审期间不改树。`/memory inbox` 和 Web Inbox 展示旧句、新句、目标路径和用户来源。确认时要求精确路径和旧原文唯一命中；旧句已改、节点已移动或来源失效时，不写树，也不自动改成新增。
 - **活动日记（已停用）**：pi 扩展不再注册 `memory_diary`，也不再通过日记流程生成或更新树内日记。保留原始事件、按日聚合能力和已有日记节点，不做迁移或删除。
 - **整理（tidy）**：模型读记忆树（Markdown 只作只读 review 视图）→ 调 `memory_propose(ops)` 提交**结构化操作列表**（`add_leaf`/`update_leaf`/`remove_leaf`/`rename`/`move`/`add_node`/`delete`/`set_note`/`set_summary`）→ **直接落盘为一个版本**（对克隆树先干跑校验，失败整批回滚；成功则按序原子应用）。不重写整棵树，未提及的节点保持不变。本轮 tidy 的变更可在 `/memory changes`（按版本分组）看到，`/memory rollback <id>` 回滚。
 - **可回滚**：任意版本由「当前态 + 逆推 `revision_id > target` 的 undo 行」物化；`/memory rollback <id>` 只是再落一版，不改写历史，因此可前滚。`/memory changes` 的逐条变更由 undo 行 + 物化态**派生**，不另占存储。
@@ -176,7 +177,8 @@ npm run crash-verify   # 写入中 SIGKILL，验证 db 完好（WAL）
 - [x] P4 原始证据采集（episodes 永久保留 + evidence 溯源链接）
 - [ ] 独立活动查询应用（可复用 `dayDigest`，活动日记不写入记忆树）
 - [x] pi-live 评测体系（pi SDK 真实会话 × 生产 extension；HaluMem + LoCoMo 双基准，判分分流 + 重判工作流）
-- [ ] M2 软更新替换（偏好/关系类演变的隐式 supersede；评测已知主要缺口，precision 0.856）
+- [x] M2 软更新首期（Pi 摘要提议，Inbox 人审后精确替换）
+- [ ] M2 后续（明确字段的自动替换、真实模型与评测集质量对照）
 - [ ] M5 语义向量层（bge-small-zh + RRF 融合；检索层实测非瓶颈，低优先）
 
 详见 [PLAN.md](./PLAN.md)。

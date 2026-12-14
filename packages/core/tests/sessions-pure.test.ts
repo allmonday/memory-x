@@ -131,9 +131,10 @@ test("parseSummaryResponse：字段归一化（标题截断/outcome 回退/假 e
     candidates: [
       { op: "add", path: "/tangkikodo/开发环境/", fact: "太短", episode_id: 100 },
       { op: "add", path: "/tangkikodo/开发环境", fact: "Vertex Gemini 拒绝 anyOf schema。", episode_id: 999 },
-      { op: "update", path: "tangkikodo/开发环境", fact: "缺少 match_leaf 的 update 应降级为 add。", match_leaf: null, episode_id: 200 },
-      { op: "add", path: "a/b", fact: "第四条应被截断丢弃。", episode_id: 100 },
-      { op: "add", path: "a/b/c", fact: "第五条也应被截断丢弃。", episode_id: 100 },
+      { op: "update", path: "tangkikodo/开发环境", fact: "缺少 match_leaf 的 update 应直接丢弃。", match_leaf: null, episode_id: 200 },
+      { op: "add", path: "a/b", fact: "保留的第二条合法候选。", episode_id: 100 },
+      { op: "add", path: "a/b/c", fact: "保留的第三条合法候选。", episode_id: 100 },
+      { op: "add", path: "a/b/c/d", fact: "超过候选上限，应被丢弃。", episode_id: 100 },
     ],
   });
   const r = parseSummaryResponse(raw, v);
@@ -145,8 +146,28 @@ test("parseSummaryResponse：字段归一化（标题截断/outcome 回退/假 e
   assert.equal(r.candidates.length, 3);
   assert.equal(r.candidates[0]!.path, "tangkikodo/开发环境");
   assert.equal(r.candidates[0]!.episodeId, null); // 999 不在本会话
-  assert.equal(r.candidates[1]!.op, "add"); // update 无 match_leaf → 降级
-  assert.equal(r.candidates[1]!.matchLeaf, null);
-  assert.equal(r.candidates[1]!.episodeId, 200);
+  assert.deepEqual(r.candidates.map((c) => c.path), ["tangkikodo/开发环境", "a/b", "a/b/c"]);
+  assert.ok(r.candidates.every((c) => c.op === "add" && c.matchLeaf === null));
   assert.ok(r.candidates.every((c) => c.fingerprint.length === 16));
+});
+
+test("parseSummaryResponse：更新须绑定真实的旧值上下文和对应用户事件", () => {
+  const path = "个人/开发偏好";
+  const leaf = "我默认用 Postgres ← 2026-11-20";
+  const base = { op: "update", path, match_leaf: "我默认用 Postgres", fact: "我默认用 SQLite", episode_id: 1 };
+  const context = [{ episodeId: 1, userText: "我把默认数据库改成 SQLite", leaves: [{ path, leaf }] }];
+  const validIds = new Set([1, 2]);
+  const parse = (overrides: object, provided = context) => parseSummaryResponse(JSON.stringify({
+    title: "更新默认数据库", candidates: [{ ...base, ...overrides }],
+  }), validIds, provided)!;
+  assert.equal(parse({}).candidates[0]?.op, "update");
+  for (const bad of [
+    { match_leaf: null }, { path: "个人/相近偏好" }, { match_leaf: "未提供的旧句" },
+    { episode_id: 2 }, { episode_id: null }, { episode_id: 42 }, { fact: "我默认用 Postgres" },
+  ]) {
+    const result = parse(bad);
+    assert.equal(result.title, "更新默认数据库");
+    assert.deepEqual(result.candidates, [], JSON.stringify(bad));
+  }
+  assert.deepEqual(parse({}, []).candidates, [], "没有上下文（如批量历史回填）不产生替换");
 });
