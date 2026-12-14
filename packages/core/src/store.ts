@@ -1057,7 +1057,7 @@ export class MemoryStore {
       const rows = this.db
         .prepare(
           `SELECT path, title,
-             snippet(memory_fts, 2, '«', '»', '…', 16) AS snip, rank
+             snippet(memory_fts, -1, '«', '»', '…', 16) AS snip, rank
            FROM memory_fts WHERE memory_fts MATCH ? AND path != ''${scopeClause}
            ORDER BY rank LIMIT ?`,
         )
@@ -1078,7 +1078,15 @@ export class MemoryStore {
 
     if (shortTerms.length > 0) {
       const scopeClause = sc ? " AND (n.path = ? OR n.path LIKE ? ESCAPE '\\')" : "";
+      // 保持原候选 SQL/去重/限额，仅给已命中的节点回取一条匹配叶子。
+      const matchingLeaf = this.db.prepare(
+        `SELECT l.text FROM leaves l WHERE l.node_id = (SELECT id FROM nodes WHERE path = ?)
+           AND l.text LIKE ? ESCAPE ' ' ORDER BY l.ord, l.id LIMIT 1`,
+      );
+      // SQLite LIKE 默认只折叠 ASCII 大小写；折叠不改变原文的截取下标。
+      const fold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
       for (const term of shortTerms) {
+        const foldedTerm = fold(term);
         const pat = `%${term}%`;
         const rows = this.db
           .prepare(
@@ -1090,12 +1098,16 @@ export class MemoryStore {
           .all(pat, pat, pat, ...(sc ? [sc, scopePat] : [])) as Array<{ path: string; title: string; content: string | null }>;
         for (const r of rows) {
           if (seen.has(r.path)) continue;
-          const body = r.content ?? "";
-          const idx = body.indexOf(term);
-          const snip =
-            idx >= 0
-              ? `${idx > 20 ? "…" : ""}${body.slice(Math.max(0, idx - 20), idx + 60)}`
-              : r.title;
+          let source = r.content ?? "";
+          let idx = fold(source).indexOf(foldedTerm);
+          if (idx < 0) {
+            const leaf = matchingLeaf.get(r.path, pat) as { text: string } | undefined;
+            source = leaf?.text ?? r.title;
+            idx = fold(source).indexOf(foldedTerm);
+          }
+          const start = Math.max(0, idx - 20);
+          const end = idx + 60;
+          const snip = idx < 0 ? source : `${start > 0 ? "…" : ""}${source.slice(start, end)}${end < source.length ? "…" : ""}`;
           seen.set(r.path, { path: r.path, title: r.title, snippet: snip, via: "like", rank: 99 });
         }
       }

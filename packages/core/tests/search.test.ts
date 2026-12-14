@@ -57,6 +57,35 @@ test("LIKE 兜底：2 字短词（trigram 无法命中）", async () => {
   assert.equal(hits[0]!.via, "like");
 });
 
+test("FTS 片段来自实际命中的列：标题、路径或长 note", async () => {
+  const { mf } = await seeded();
+  await mf.upsertNode("标题独有火星旅馆", "空白占位");
+  await mf.upsertNode("技术目录/层次", "通用信息");
+
+  const [title] = mf.search("火星旅馆");
+  assert.equal(title?.via, "fts");
+  assert.match(title!.snippet, /«火星旅馆»/);
+  assert.doesNotMatch(title!.snippet, /空白占位/);
+  const [path] = mf.search("技术目录", 5, "技术目录/层次");
+  assert.equal(path?.path, "技术目录/层次");
+  assert.match(path!.snippet, /«技术目录»\/层次/);
+  assert.match(mf.search("崩溃窗口")[0]!.snippet, /«崩溃窗口»/);
+});
+
+test("LIKE 片段来自实际命中的叶子、note 或标题，保留原大小写并去重", async () => {
+  const { mf } = await seeded();
+  await mf.upsertNode("工作/架构", "台账使用 SQLite");
+  await mf.upsertNode("工作/架构", "历史台账的另一条说明");
+  await mf.writeNote("工作/架构", "部署信息：启用 HTTPS");
+  await mf.upsertNode("交付清单", "通用信息");
+  const hits = mf.search("台账");
+  assert.deepEqual(hits.map(({ path, via, snippet }) => ({ path, via, snippet })), [
+    { path: "工作/架构", via: "like", snippet: "台账使用 SQLite" },
+  ]);
+  assert.equal(mf.search("ht")[0]?.snippet, "部署信息：启用 HTTPS");
+  assert.equal(mf.search("交付")[0]?.snippet, "交付清单");
+});
+
 test("CJK 长词滑窗拆分：整句可命中包含其片段的文档", async () => {
   const { mf } = await seeded();
   // 整句作为子串匹配不到；滑窗 trigram 后应命中含「镜像方案」的 content
